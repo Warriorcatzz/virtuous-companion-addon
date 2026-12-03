@@ -164,6 +164,8 @@ assert(list.ColumnDisplay.VirtuousDiscordHeader == originalHeader, "Installation
 
 -- New and old payloads replace the persisted directory; absent data clears it.
 function Virtuous:Notify() end
+function Virtuous:IsGuildMember() return true end
+function Virtuous:GuildScope() return "virtuous@test" end
 assert(loadfile("Bridge.lua"))("VirtuousCompanion", Virtuous)
 VirtuousAddonDB.outbox = {}
 VirtuousAddonDB.tickets = {}
@@ -174,4 +176,10 @@ assert(Virtuous:DiscordNameForCharacter("Main") == "Renamed")
 VirtuousDesktopInbox = { protocol = 1, generatedAt = "old-server" }
 Virtuous:ConsumeDesktopInbox()
 assert(Virtuous:DiscordNameForCharacter("Main") == "")
+function Virtuous:IsGuildMember() return false end
+VirtuousAddonDB.discordRoster = { { wowName = "Main", discordName = "Guild only" } }
+Virtuous:RebuildDiscordRoster()
+assert(Virtuous:DiscordNameForCharacter("Main") == "", "Non-guild characters cannot read a cached directory")
+list:RefreshLayout()
+assert(not row.VirtuousDiscordName:IsShown() and not list.ColumnDisplay.VirtuousDiscordHeader:IsShown())
 print("Discord roster: mapping, headers, scrolling, native layouts and inbox checks passed")

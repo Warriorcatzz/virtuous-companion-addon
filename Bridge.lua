@@ -9,6 +9,7 @@ local function asSet(values)
 end
 
 function Virtuous:ConsumeDesktopInbox()
+  if not self:IsGuildMember() then return end
   if type(VirtuousDesktopInbox) ~= "table" or VirtuousDesktopInbox.protocol ~= 1 then return end
   if VirtuousDesktopInbox.generatedAt ~= nil and VirtuousAddonDB.lastSyncAt == VirtuousDesktopInbox.generatedAt then
     VirtuousDesktopInbox = nil
@@ -23,12 +24,22 @@ function Virtuous:ConsumeDesktopInbox()
   if type(VirtuousDesktopInbox.tickets) == "table" then VirtuousAddonDB.tickets = VirtuousDesktopInbox.tickets end
   if type(VirtuousDesktopInbox.raids) == "table" then VirtuousAddonDB.raids = VirtuousDesktopInbox.raids end
   if type(VirtuousDesktopInbox.characters) == "table" then VirtuousAddonDB.characters = VirtuousDesktopInbox.characters end
+  if type(VirtuousDesktopInbox.professionDirectory) == "table" then
+    VirtuousAddonDB.professionDirectory = VirtuousDesktopInbox.professionDirectory
+    VirtuousAddonDB.professionCatalogue = type(VirtuousDesktopInbox.professionCatalogue) == "table" and VirtuousDesktopInbox.professionCatalogue or nil
+    VirtuousAddonDB.professionDirectorySyncedAt = VirtuousDesktopInbox.generatedAt
+    VirtuousAddonDB.professionDirectoryGuildScope = self:GuildScope()
+    VirtuousAddonDB.professionDirectoryGuildIdentity = self.GuildIdentity and self:GuildIdentity() or nil
+  end
   -- Replace the whole directory, including an empty snapshot, to clear old links.
   VirtuousAddonDB.discordRoster = type(VirtuousDesktopInbox.discordRoster) == "table" and VirtuousDesktopInbox.discordRoster or {}
   if self.RebuildDiscordRoster then self:RebuildDiscordRoster() end
   VirtuousAddonDB.officerTools = type(VirtuousDesktopInbox.officerTools) == "table" and VirtuousDesktopInbox.officerTools or { authorized = false, entries = {} }
   if VirtuousDesktopInbox.cursor ~= nil then VirtuousAddonDB.cursor = VirtuousDesktopInbox.cursor end
   VirtuousAddonDB.lastSyncAt = VirtuousDesktopInbox.generatedAt
+  VirtuousAddonDB.desktopGuildScope = self:GuildScope()
+  VirtuousAddonDB.desktopGuildIdentity = self.GuildIdentity and self:GuildIdentity() or nil
+  if self.RecordDesktopGuildData then self:RecordDesktopGuildData() end
   VirtuousAddonDB.notices = type(VirtuousDesktopInbox.notices) == "table" and VirtuousDesktopInbox.notices or {}
   VirtuousDesktopInbox = nil
   self:Notify(string.format("Sync imported: %d ticket(s), %d raid(s), %d action(s) still pending.", #VirtuousAddonDB.tickets, #VirtuousAddonDB.raids, #VirtuousAddonDB.outbox))
@@ -39,6 +50,12 @@ function Virtuous:ConsumeDesktopInbox()
 end
 
 function Virtuous:SyncSummary()
+  if not self:IsGuildMember() then return "Only available to Virtuous guild characters" end
+  if not self:HasDesktopData() then
+    local shared = self.GetGuildSharedData and self:GetGuildSharedData()
+    if shared then return "Guild data shared by " .. tostring(shared.receivedFrom or "a guild member") end
+    return "Waiting for a guild member to share data"
+  end
   local last = VirtuousAddonDB.lastSyncAt or "Never"
   return string.format("Last helper sync: %s", tostring(last))
 end

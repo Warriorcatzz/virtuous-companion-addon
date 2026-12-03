@@ -4,6 +4,129 @@ _G.Virtuous = Virtuous
 local PROTOCOL = 1
 local MAX_OUTBOX = 100
 
+local function realmKey(value)
+  return tostring(value or ""):lower():gsub("[%s%-]", "")
+end
+
+-- SavedVariables are account-wide; access always follows the character that
+-- is actually logged in, never a linked main or a cached desktop permission.
+function Virtuous:IsGuildMember()
+  if IsInGuild and not IsInGuild() then return false end
+  local name = GetGuildInfo and GetGuildInfo("player")
+  if not name or name == "" then
+    -- Forever can populate the current guild club before legacy unit info.
+    local clubId = C_Club and C_Club.GetGuildClubId and C_Club.GetGuildClubId()
+    local info = clubId and C_Club.GetClubInfo and C_Club.GetClubInfo(clubId)
+    name = info and info.name
+  end
+  return type(name) == "string" and name:lower() == "virtuous"
+end
+
+function Virtuous:GuildScope()
+  if not self:IsGuildMember() then return nil end
+  local clubId = C_Club and C_Club.GetGuildClubId and C_Club.GetGuildClubId()
+  if clubId then return "virtuous@club-" .. tostring(clubId) end
+  local guildRealm
+  if GetGuildInfo then local _, _, _, realm = GetGuildInfo("player"); guildRealm = realm end
+  local realm = guildRealm and guildRealm ~= "" and guildRealm or (GetRealmName and GetRealmName())
+  if not realm or realm == "" then realm = GetNormalizedRealmName and GetNormalizedRealmName() end
+  if realm and realm ~= "" then return "virtuous@" .. realmKey(realm) end
+  -- Missing display realm data must not disable a known guild character.
+  -- Player GUIDs retain the server identity even when the realm APIs are blank.
+  local guid = UnitGUID and UnitGUID("player")
+  local serverId = guid and guid:match("^Player%-(%d+)%-")
+  if serverId then return "virtuous@server-" .. serverId end
+  return nil
+end
+
+function Virtuous:GuildIdentity()
+  if not self:IsGuildMember() then return nil end
+  local identity = { realms = {} }
+  local clubId = C_Club and C_Club.GetGuildClubId and C_Club.GetGuildClubId()
+  if clubId then identity.club = tostring(clubId) end
+  local guid = UnitGUID and UnitGUID("player")
+  identity.server = guid and guid:match("^Player%-(%d+)%-")
+  local function addRealm(value)
+    local name = realmKey(value)
+    if name ~= "" then identity.realms[name] = true end
+  end
+  if GetGuildInfo then local _, _, _, realm = GetGuildInfo("player"); addRealm(realm) end
+  addRealm(GetRealmName and GetRealmName())
+  addRealm(GetNormalizedRealmName and GetNormalizedRealmName())
+  return identity
+end
+
+local function cachedGuildIdentity(scope, remembered)
+  if type(scope) ~= "string" then return nil end
+  local identity = { realms = {} }
+  if type(remembered) == "table" then
+    if type(remembered.club) == "string" then identity.club = remembered.club end
+    if type(remembered.server) == "string" then identity.server = remembered.server end
+    if type(remembered.realms) == "table" then
+      for realm, known in pairs(remembered.realms) do if type(realm) == "string" and known then identity.realms[realm] = true end end
+    end
+  end
+  local club, server = scope:match("^virtuous@club%-(.+)$"), scope:match("^virtuous@server%-(%d+)$")
+  if club then
+    if identity.club and identity.club ~= club then return nil end
+    identity.club = club
+  elseif server then
+    if identity.server and identity.server ~= server then return nil end
+    identity.server = server
+  else
+    local realm = scope:match("^virtuous@(.+)$")
+    if not realm then return nil end
+    identity.realms[realm] = true
+  end
+  return identity
+end
+
+local function sameGuildIdentity(saved, current)
+  if not saved or not current then return false end
+  -- Live identifiers may arrive late or disappear briefly. They may never
+  -- bridge two known servers or two different guild clubs.
+  if saved.club and current.club and saved.club ~= current.club then return false end
+  if saved.server and current.server and saved.server ~= current.server then return false end
+  if saved.club and saved.club == current.club then return true end
+  if saved.server and saved.server == current.server then return true end
+  for realm in pairs(saved.realms) do if current.realms[realm] then return true end end
+  return false
+end
+
+function Virtuous:DesktopGuildScopeMatches()
+  return self:GuildScopeMatches(VirtuousAddonDB.desktopGuildScope, VirtuousAddonDB.desktopGuildIdentity)
+end
+
+function Virtuous:GuildScopeMatches(scope, identity)
+  local current = self:GuildIdentity()
+  return current ~= nil and sameGuildIdentity(cachedGuildIdentity(scope, identity), current)
+end
+
+function Virtuous:HasProfessionDirectory()
+  return self:HasDesktopData() and self:GuildScopeMatches(VirtuousAddonDB.professionDirectoryGuildScope, VirtuousAddonDB.professionDirectoryGuildIdentity)
+end
+
+function Virtuous:RebindDesktopGuildScope()
+  if not VirtuousAddonDB.lastSyncAt then return end
+  local current, scope = self:GuildIdentity(), self:GuildScope()
+  if not current or not scope then return end
+  local oldScope = VirtuousAddonDB.desktopGuildScope
+  local saved = oldScope and cachedGuildIdentity(oldScope, VirtuousAddonDB.desktopGuildIdentity)
+  -- The pre-sharing cache has no scope; migrate it only on a live guild member.
+  if oldScope and not sameGuildIdentity(saved, current) then return end
+  if saved then
+    current.club, current.server = current.club or saved.club, current.server or saved.server
+    for realm in pairs(saved.realms) do current.realms[realm] = true end
+  end
+  VirtuousAddonDB.desktopGuildScope = scope
+  -- This metadata is private and is not included in the guild-sharing schema.
+  VirtuousAddonDB.desktopGuildIdentity = current
+end
+
+function Virtuous:HasDesktopData()
+  return VirtuousAddonDB.lastSyncAt ~= nil and self:DesktopGuildScopeMatches()
+end
+
 local function now()
   return time and time() or 0
 end
@@ -37,13 +160,17 @@ function Virtuous:InitializeDatabase()
   VirtuousAddonDB.raids = type(VirtuousAddonDB.raids) == "table" and VirtuousAddonDB.raids or {}
   VirtuousAddonDB.characters = type(VirtuousAddonDB.characters) == "table" and VirtuousAddonDB.characters or {}
   VirtuousAddonDB.discordRoster = type(VirtuousAddonDB.discordRoster) == "table" and VirtuousAddonDB.discordRoster or {}
+  VirtuousAddonDB.professionDirectory = type(VirtuousAddonDB.professionDirectory) == "table" and VirtuousAddonDB.professionDirectory or {}
+  VirtuousAddonDB.professionScans = type(VirtuousAddonDB.professionScans) == "table" and VirtuousAddonDB.professionScans or {}
   VirtuousAddonDB.officerTools = type(VirtuousAddonDB.officerTools) == "table" and VirtuousAddonDB.officerTools or { authorized = false, entries = {} }
   VirtuousAddonDB.notices = type(VirtuousAddonDB.notices) == "table" and VirtuousAddonDB.notices or {}
   VirtuousAddonDB.sequence = tonumber(VirtuousAddonDB.sequence) or 0
   VirtuousAddonDB.character = playerIdentity()
+  if self.InitializeProfessions then self:InitializeProfessions() end
 end
 
 function Virtuous:CurrentCharacter()
+  if not self:IsGuildMember() then return nil end
   local player = UnitName("player")
   if not player then return nil end
   for _, character in ipairs(VirtuousAddonDB.characters or {}) do
@@ -53,6 +180,8 @@ function Virtuous:CurrentCharacter()
 end
 
 function Virtuous:QueueEvent(eventType, payload)
+  if not self:IsGuildMember() then return false, "Virtuous Companion is only available on characters in the Virtuous guild." end
+  if not self:HasDesktopData() then return false, "Connect your own desktop Companion to submit tickets or signup changes. Guild-shared information is read-only." end
   if #VirtuousAddonDB.outbox >= MAX_OUTBOX then return false, "The local queue is full. Use /reload so Virtuous Companion can upload it, then reload again after sync." end
   local event = {
     id = makeId(),
@@ -103,6 +232,7 @@ end
 
 function Virtuous:QueueRaidSignup(raid, action, raidRole)
   if type(raid) ~= "table" or not raid.id then return false, "That raid is not available." end
+  if raid.guildShared then return false, "This is a guild-shared raid overview. Connect your own desktop Companion to sign up." end
   for _, event in ipairs(VirtuousAddonDB.outbox or {}) do
     if event.type == "raid.signup" and event.payload and tostring(event.payload.eventId) == tostring(raid.id) then
       return false, "A signup change for this raid is already waiting to synchronise."
@@ -126,18 +256,45 @@ function Virtuous:Notify(message)
 end
 
 function Virtuous:PendingCount()
+  if not self:IsGuildMember() then return 0 end
   return VirtuousAddonDB and #VirtuousAddonDB.outbox or 0
+end
+
+function Virtuous:UpdateGuildAccess()
+  if not VirtuousAddonDB then return end
+  local scope = self:GuildScope()
+  if not scope then VirtuousAddonDB.guildShared = nil end
+  if self.activeGuildScope ~= scope then
+    if self.ResetGuildSharing then self:ResetGuildSharing() end
+    -- Peer data never crosses guilds or survives logging into a non-member.
+    if VirtuousAddonDB.guildShared and VirtuousAddonDB.guildShared.scope ~= scope then VirtuousAddonDB.guildShared = nil end
+    self.activeGuildScope = scope
+  end
+  if self:IsGuildMember() then
+    self:RebindDesktopGuildScope()
+    if self.ConsumeDesktopInbox then self:ConsumeDesktopInbox() end
+    if self:HasDesktopData() and self.RecordDesktopGuildData
+      and (not VirtuousAddonDB.desktopPublic or VirtuousAddonDB.desktopPublic.scope ~= scope) then self:RecordDesktopGuildData() end
+    if self.RebuildDiscordRoster then self:RebuildDiscordRoster() end
+    if self.CreateWindow then self:CreateWindow() end
+    if self.StartGuildSharing then self:StartGuildSharing() end
+  end
+  if self.Refresh then self:Refresh() end
 end
 
 local events = CreateFrame("Frame")
 events:RegisterEvent("ADDON_LOADED")
 events:RegisterEvent("PLAYER_LOGIN")
+events:RegisterEvent("PLAYER_ENTERING_WORLD")
+events:RegisterEvent("GUILD_ROSTER_UPDATE")
+events:RegisterEvent("PLAYER_GUILD_UPDATE")
 events:SetScript("OnEvent", function(_, event, arg)
   if event == "ADDON_LOADED" and arg == addonName then
     Virtuous:InitializeDatabase()
-    if Virtuous.ConsumeDesktopInbox then Virtuous:ConsumeDesktopInbox() end
   elseif event == "PLAYER_LOGIN" then
     VirtuousAddonDB.character = playerIdentity()
-    if Virtuous.CreateWindow then Virtuous:CreateWindow() end
+    Virtuous:UpdateGuildAccess()
+  elseif event == "PLAYER_ENTERING_WORLD" or event == "GUILD_ROSTER_UPDATE" or event == "PLAYER_GUILD_UPDATE" then
+    Virtuous:UpdateGuildAccess()
   end
 end)

@@ -1,6 +1,6 @@
 # Virtuous Companion WoW addon
 
-The in-game Virtuous guild client. It adds Tickets and Raid Signups tabs to the right side of Blizzard's Guild & Communities window. Officers also receive a server-authorised Guild Ranks tab. Material and absence forms live together under Tickets. Use `/virtuous` or `/vt` to open that window on the Companion tabs.
+The in-game Virtuous guild client. One Companion tab in Blizzard's Guild & Communities window contains Tickets, Raid Signups and Professions, with navigation inside the tab. Officers also receive a separate server-authorised Guild Ranks tab. Material and absence forms live together under Tickets. Use `/virtuous` or `/vt` to open Companion.
 
 ## Install
 
@@ -12,7 +12,7 @@ World of Warcraft/_forever_/Interface/AddOns/VirtuousCompanion/
 
 The addon targets the Forever/Camelot client with interface `16001`.
 
-The official source is [Warriorcatzz/virtuous-companion-addon](https://github.com/Warriorcatzz/virtuous-companion-addon). Download the packaged ZIP from [GitHub Releases](https://github.com/Warriorcatzz/virtuous-companion-addon/releases), not GitHub's source-code ZIP. Extract its `VirtuousCompanion` folder into `Interface/AddOns`. The separate desktop Companion is required for Discord sign-in and guild sync. **Log in to the [Virtuous website](https://virtuous.dk), then download the Windows desktop app from [virtuous.dk/companion](https://virtuous.dk/companion).** Desktop installers are available only through the website after login. Once installed and connected to Discord, the app receives automatic updates privately.
+The official source is [Warriorcatzz/virtuous-companion-addon](https://github.com/Warriorcatzz/virtuous-companion-addon). Download the packaged ZIP from [GitHub Releases](https://github.com/Warriorcatzz/virtuous-companion-addon/releases), not GitHub's source-code ZIP. Extract its `VirtuousCompanion` folder into `Interface/AddOns`. Guild characters can receive raid overviews and Discord display names from other online guild members without the desktop app. Your own desktop Companion is required for Discord sign-in, private tickets and signup actions. **Log in to the [Virtuous website](https://virtuous.dk), then download the Windows desktop app from [virtuous.dk/companion](https://virtuous.dk/companion).** Desktop installers are available only through the website after login. Once installed and connected to Discord, the app receives automatic updates privately.
 
 The project's CurseForge description is maintained in [docs/curseforge-description.md](docs/curseforge-description.md).
 
@@ -48,17 +48,34 @@ Only the main addon is distributed. The desktop-generated `VirtuousCompanion_Dat
 - Create structured guild-bank material requests.
 - Create structured absence tickets with first/last dates and a private reason.
 - Open any synced ticket to see its status and recent replies from Discord, virtuous.dk, or WoW, then queue an answer back to the same private Discord channel.
-- View upcoming raids for the teams assigned to your account in the database, plus signup totals, roster names, and your current signup state.
+- View upcoming raids for the teams assigned to your account, your Main, and your own signup status.
 - Sign up with the Main assigned to that raid's team in the database, regardless of the currently logged-in WoW character, or withdraw the signup.
 - Choose Tank or Melee when signing up a Feral Combat Druid.
 - Persist actions in a retry-safe SavedVariables outbox with stable IDs.
 - Import the authorised ticket, character, raid, and signup snapshots.
+- Read professions, skill ranks and learned recipes automatically for your guild characters. Your own crafts appear immediately; reload or log out to let the desktop Companion share them with the guild database.
+- Search the Professions page by item, recipe or profession to find a character and their owner's Discord server display name. Searches also match character and Discord names. The directory uses registered character ownership and current guild membership; tickets and officer permissions are never included.
 - Show a Discord column to the right of Note in the normal guild roster. Known character owners use their synced Discord server display name; unknown or ambiguous names stay blank. Hover a row to read the full Discord name. Native chat and profession/achievement views keep their existing layout.
+- Show the current character's professions and skill ranks automatically, without opening a profession window.
+- Browse the recipe catalogue supplied by the desktop sync, including crafts without a recorded guild crafter. Search items, recipes and crafters; filter by profession, category, armour type, equipment slot and guild availability, and sort by name, profession, crafter count or required skill.
+- Click a craft to see every recorded guild character who can make it, with their Discord display names. Catalogue records and confirmed learned recipes remain separate: an empty crafter list means nobody has recorded that craft yet.
 - Review confirmed guild-rank mismatches in a compact Character / Current / Expected list. Correct ranks, missing characters and ambiguous assignments are omitted. Full roleplay names resolve through a unique first name when needed, while Guild Master and Guild Officer ranks remain independent. Officers can promote or demote one rank step at a time.
 - Rank changes use Blizzard's out-of-combat action-button template and native guild commands, recheck the current rank when clicked, and report success only after the live roster confirms a change.
 - Keep the protocol ready for future versioned loot/mail events.
 
 ## Important sync behaviour
+
+### Sharing between guild members
+
+The addon operates only while the currently logged-in character belongs to **Virtuous** in game. Having a guild main or a desktop login does not enable it on non-guild alts. Leaving the guild hides the Companion UI, disables actions and stops pending transfers. The live guild roster also checks incoming senders; party, raid and whisper messages are ignored.
+
+On login and periodically thereafter, addons exchange small version/hash offers over WoW's guild addon channel. Each raid team and the Discord display-name directory have their own desktop-sync timestamp and content fingerprint. Timestamps establish which version is newer; a hash alone cannot establish age. Only newer, different content is requested. Matching content at a newer timestamp updates the version without retransmitting it. Same-version conflicts have a deterministic fingerprint tie-breaker. These fingerprints detect changes and transfer corruption; they are not digital signatures.
+
+Transfers run in the background at no more than four messages per second, with 180-byte data chunks (about 720 bytes of data per second). Incoming data replaces a snapshot only after complete reassembly, schema validation and a matching hash. Partial transfers expire, oversized transfers are rejected, and older versions cannot overwrite newer ones. Team updates preserve other teams; a newer empty team snapshot clears cancelled raids. Cached public data can be relayed by addon-only guild members, preserving the original version. Data expires after seven days without a fresh desktop sync.
+
+Only raid titles, teams, times, signup character names and the character-to-Discord-display-name directory are shared. Private tickets/replies, absence reasons, linked character IDs, personal signup state, credentials, action acknowledgements and officer tools are never included. Peer data uses a separate cache and never changes the private desktop inbox or outbox. Shared raid views are read-only; tickets and signup changes require the member's own authenticated desktop Companion. No reload is needed to receive guild messages; a desktop user still reloads to import a newly downloaded website snapshot before sharing it.
+
+### Your own desktop sync
 
 WoW addons cannot call the guild HTTPS API. WoW writes SavedVariables during `/reload` or logout, and can overwrite external edits while running. Therefore:
 
@@ -70,6 +87,24 @@ WoW addons cannot call the guild HTTPS API. WoW writes SavedVariables during `/r
 
 The desktop application is intentionally only a secure transport helper. Guild workflows stay inside this addon. Loot fulfillment should be added as a new event type only after the Forever mail events and attachment APIs are verified in the actual client.
 
+### Profession recipes
+
+Your profession names and current skill ranks are read automatically from the character's native skill list. The Professions page does not need a recipe scan to show them. A temporarily loading skill list preserves the previously captured profile.
+
+Learned recipes are pulled automatically at login and when your character's spell knowledge changes. The addon checks the synced recipe catalogue against the player's native spell knowledge; it does not open profession windows or cast profession spells. This requires a complete catalogue matching the running client build and ready character spell data. Loading, incomplete or mismatched data preserves previous knowledge.
+
+Your own crafts immediately show "You can craft" in the browser, and your character is marked "(you)" in the crafter list. There is no need to press Refresh or wait for a desktop round trip to see your recipes. WoW still saves the shared export only on reload or logout; the running desktop Companion then uploads it automatically.
+
+Automatic catalogue checks update only the recipes covered by that catalogue version and preserve previously recorded recipes outside its coverage. Opening a native profession window also records a full learned-recipe snapshot, including recipes absent from the catalogue. Native scans retry briefly while data loads and keep the previous full snapshot if the source is filtered, linked from another player or unavailable. The Companion browser's filters do not affect native scans. Opening a second profession or logging into another character preserves the other scans. Explicitly unlearning a profession removes its recipes after sync.
+
+The recipe browser combines the catalogue delivered by the guild service with recorded guild crafters. Catalogue entries remain visible when no guild crafter is known. Its source/build metadata comes with that sync; use the footer source link to read the data attribution. Current catalogue integration uses [ForeverDB.net](https://foreverdb.net) client records. The displayed source coverage does not claim that every client record is currently obtainable in game.
+
+Choose a profession, category, armour type or equipment slot to narrow the list. The availability filter separates crafts with recorded guild crafters from those without one. The compact table fits the native guild panel; hover a craft for its item details. Clicking an item or recipe opens the complete character/Discord list, with pages when needed. Searching also matches crafter and Discord display names.
+
+Link each character to your account on virtuous.dk before sharing its recipes. The server verifies ownership rather than trusting a character name from the addon. Profession uploads are separate from ticket and signup actions, so a failed profession sync keeps the previous directory and does not hold up those actions. Profession search needs your desktop Companion's authenticated directory; the cached catalogue and crafter directory stay within their verified guild scope and are not sent over the guild addon-message channel.
+
 ## Tests
 
 On Linux, install Lua 5.1 and run `bash scripts/test.sh`. It syntax-checks the Lua files, downloads the unmodified Forever [SecureTemplates.lua](https://raw.githubusercontent.com/Gethe/wow-ui-source/c01a87b549bbc19e0f284c1616d18654c91297de/Interface/AddOns/Blizzard_FrameXML/SecureTemplates.lua) and corresponding XML at that pinned commit, then runs `tests/*.test.lua`. The fixtures live in ignored `.test-fixtures/`. Direct Lua test runs can set `VIRTUOUS_WOW_UI_FIXTURES` to that directory; the existing workspace cache in `../.tools` remains the fallback. Rank-changing commands are mocked; the tests never change a live guild rank.
+
+On Windows, `python scripts/test-windows.py` runs the same suite using the `lupa.lua51` runtime (the existing workspace runtime is detected automatically). Guild-sharing tests simulate multiple independent clients, including hash/version negotiation, throttling, multi-chunk corruption and interruption, team updates, relay and per-character membership.

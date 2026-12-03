@@ -12,6 +12,22 @@ for extension in lua xml; do
     --output "$fixtures/wow-forever-SecureTemplates.$extension"
 done
 
+curl --fail --silent --show-error --location --retry 3 --connect-timeout 10 --max-time 60 \
+  "https://raw.githubusercontent.com/Gethe/wow-ui-source/$ui_ref/Interface/AddOns/Blizzard_Communities/CommunitiesFrame.lua" \
+  --output "$fixtures/wow-forever-CommunitiesFrame.lua"
+
+curl --fail --silent --show-error --location --retry 3 --connect-timeout 10 --max-time 60 \
+  "https://raw.githubusercontent.com/Gethe/wow-ui-source/$ui_ref/Interface/AddOns/Blizzard_APIDocumentationGenerated/GuildInfoDocumentation.lua" \
+  --output "$fixtures/wow-forever-GuildInfoDocumentation.lua"
+
+for entry in \
+  "Blizzard_ProfessionsTemplates/Blizzard_Professions.lua:Professions.lua" \
+  "Blizzard_APIDocumentationGenerated/TradeSkillUITypesDocumentation.lua:TradeSkillUITypesDocumentation.lua"; do
+  curl --fail --silent --show-error --location --retry 3 --connect-timeout 10 --max-time 60 \
+    "https://raw.githubusercontent.com/Gethe/wow-ui-source/$ui_ref/Interface/AddOns/${entry%%:*}" \
+    --output "$fixtures/wow-forever-${entry##*:}"
+done
+
 for source in ./*.lua tests/*.test.lua; do luac5.1 -p "$source"; done
 for test in tests/*.test.lua; do
   echo "Running $test"

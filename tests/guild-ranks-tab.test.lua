@@ -28,7 +28,9 @@ local function region(top)
   function self:SetShown(value) self.shown = value end
   function self:IsShown() return self.shown end
   function self:SetText(value) self.text = value end
+  function self:SetTextColor() end
   function self:SetEnabled(value) self.enabled = value end
+  function self:SetChecked(value) self.checked = value end
   function self:SetAttribute(name, value) self[name] = value end
   function self:ClearAllPoints() self.anchors = {} end
   function self:SetPoint(...) table.insert(self.anchors, { ... }) end
@@ -37,7 +39,8 @@ local function region(top)
   return self
 end
 
-local page = { rows = {} }
+local page = region()
+page.rows = {}
 for index = 1, 5 do
   local row = region()
   for _, name in ipairs({ "action", "name", "current", "expected" }) do row[name] = region() end
@@ -45,13 +48,56 @@ for index = 1, 5 do
 end
 for _, name in ipairs({ "summary", "empty", "warning", "pageText", "previous", "next", "header" }) do page[name] = region() end
 local host = {}
-local window = { pages = { officer = page }, tabs = { tickets = region(), raids = region(), officer = region() } }
+local window = { pages = { officer = page, tickets = region(), raids = region(), professions = region() }, tabs = { companion = region(), officer = region() } }
 function window:GetParent() return host end
+function window:IsShown() return true end
 local refreshOfficer = getUpvalue(Virtuous.Refresh, "refreshOfficer")
 local refreshVisibility = getUpvalue(Virtuous.Refresh, "refreshTabVisibility")
 local refreshSideTabs = getUpvalue(refreshVisibility, "refreshSideTabVisibility")
 setUpvalue(refreshOfficer, "window", window)
 VirtuousAddonDB = { officerTools = { authorized = true, entries = {} } }
+
+-- Raid cards describe the current player's signup rather than the whole
+-- roster. Deliberately omit a roster text region so rendering cannot retain
+-- a hidden dependency on displaying other members.
+local refreshRaids = getUpvalue(Virtuous.Refresh, "refreshRaids")
+local raidPage = window.pages.raids
+raidPage.empty, raidPage.feral = region(), region()
+local raidRow = region()
+for _, name in ipairs({ "title", "team", "meta", "character", "status", "action" }) do raidRow[name] = region() end
+raidPage.rows = { raidRow }
+local raid = {
+  id = "raid-1", title = "Thursday raid", teamName = "Blue",
+  startsAt = "2026-12-10T20:00:00Z", signupCharacterId = "main-1", signupCharacterName = "Yourmain",
+  mySignup = { status = "available" },
+  signups = { { characterName = "Othermember One" }, { characterName = "Othermember Two" } },
+}
+VirtuousAddonDB.raids = { raid }
+local function noPublicRoster()
+  assert(raidRow.meta.text == "2026-12-10 20:00", "Raid timing must not include a public signup count")
+  for _, name in ipairs({ "title", "team", "meta", "character", "status", "action" }) do
+    local text = tostring(raidRow[name].text or "")
+    assert(not text:find("Othermember", 1, true), "Raid cards must not list another member's signup")
+    assert(not text:find("2 signed", 1, true) and not text:find("2 signup", 1, true), "Raid cards must not show the total signup count")
+  end
+end
+refreshRaids()
+assert(raidRow:IsShown() and raidRow.status.text == "Signed up")
+assert(raidRow.action.text == "Withdraw" and raidRow.action.enabled)
+noPublicRoster()
+raid.mySignup = nil
+refreshRaids()
+assert(raidRow.status.text == "Not signed up")
+assert(raidRow.action.text == "Sign up" and raidRow.action.enabled)
+noPublicRoster()
+raid.guildShared = true
+-- A shared snapshot cannot establish a personal signup, even if stale or
+-- malformed data happens to include a personal-looking field.
+raid.mySignup = { status = "available" }
+refreshRaids()
+assert(not raidRow.action.enabled, "Guild-shared cards must remain read-only")
+assert(raidRow.status.text == "Your status unavailable", "Shared data must not claim the player's signup state")
+noPublicRoster()
 
 -- The online/member counts are additional return values, not tonumber's base.
 GetNumGuildMembers = function() return 0, 0, 0 end
@@ -153,7 +199,7 @@ setUpvalue(refreshSideTabs, "guildFrameRoot", guild)
 refreshSideTabs()
 assert(window.tabs.officer:IsShown(), "An authorized officer receives the Guild Ranks tab")
 assert(window.tabs.officer.anchors[1][5] == -44, "Tabs use the guild frame's native spacing")
-assert(window.tabs.officer.anchors[1][2] == window.tabs.raids)
+assert(window.tabs.officer.anchors[1][2] == window.tabs.companion)
 VirtuousAddonDB.officerTools.authorized = false
 refreshSideTabs()
 assert(not window.tabs.officer:IsShown(), "Unprivileged members do not receive the officer tab")
@@ -166,4 +212,25 @@ setUpvalue(Virtuous.Refresh, "refreshTicketOverview", function() error("Content 
 local ok = pcall(function() Virtuous:Refresh() end)
 assert(not ok)
 assert(window.tabs.officer:IsShown(), "Tab visibility updates before page content")
+-- Losing access while a page is open must reveal a real fallback page and
+-- transfer the selected state, rather than leaving an empty Companion pane.
+VirtuousAddonDB.officerTools.authorized = false
+setUpvalue(refreshVisibility, "activePage", "officer")
+window.pages.tickets:Hide()
+refreshVisibility()
+assert(window.pages.tickets:IsShown() and not window.pages.officer:IsShown())
+assert(window.tabs.companion.checked and not window.tabs.officer.checked, "Officer access changes must select the visible fallback page")
+VirtuousAddonDB.officerTools.authorized = true
+setUpvalue(refreshVisibility, "activePage", "officer")
+function Virtuous:HasDesktopData() return false end
+refreshVisibility()
+assert(window.tabs.companion:IsShown() and not window.tabs.officer:IsShown(), "Addon-only members see the member tab")
+assert(window.pages.raids:IsShown() and not window.pages.tickets:IsShown() and not window.pages.officer:IsShown())
+assert(window.tabs.companion.checked and not window.tabs.officer.checked, "Desktop access changes must select the shared raid page")
+function Virtuous:IsGuildMember() return false end
+refreshSideTabs()
+assert(not window.tabs.companion:IsShown() and not window.tabs.officer:IsShown(), "Non-guild characters receive no Companion tabs")
+function Virtuous:Notify() end
+assert(Virtuous:CreateWindow() == false, "Window creation is gated before accessing Blizzard UI")
+Virtuous:Toggle()
 print("Guild Ranks: roster counts, confirmed mismatches, unique aliases, pagination and tab visibility passed")

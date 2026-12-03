@@ -13,7 +13,8 @@ end
 
 function Virtuous:RebuildDiscordRoster()
   discordNames = {}
-  for _, entry in ipairs(VirtuousAddonDB.discordRoster or {}) do
+  local entries = self.VisibleDiscordRoster and self:VisibleDiscordRoster() or VirtuousAddonDB.discordRoster or {}
+  for _, entry in ipairs(entries) do
     local name = key(entry.wowName)
     local discordName = strtrim(tostring(entry.discordName or ""))
     if name ~= "" and discordName ~= "" then
@@ -27,6 +28,7 @@ function Virtuous:RebuildDiscordRoster()
 end
 
 function Virtuous:DiscordNameForCharacter(value)
+  if self.IsGuildMember and not self:IsGuildMember() then return "" end
   local name, realm = tostring(value or ""):match("^([^-]+)%-(.+)$")
   if realm then
     local normalizedRealm = GetNormalizedRealmName and GetNormalizedRealmName() or ""
@@ -38,6 +40,7 @@ function Virtuous:DiscordNameForCharacter(value)
 end
 
 local function enabled(memberList)
+  if Virtuous.IsGuildMember and not Virtuous:IsGuildMember() then return false end
   local club = memberList.GetSelectedClubInfo and memberList:GetSelectedClubInfo()
   -- The narrow chat list and native profession/achievement views keep their
   -- original layout. Forever's normal roster has room beside the note.
@@ -96,7 +99,15 @@ end
 local function refreshHeader(memberList, nativeLayout)
   local display = memberList.ColumnDisplay
   local header = display.VirtuousDiscordHeader
-  if not enabled(memberList) then if header then header:Hide() end; return end
+  if not enabled(memberList) then
+    if header then header:Hide() end
+    local note = display.VirtuousNoteHeader
+    if note and display.VirtuousHeaderPoints and not nativeLayout then
+      note:ClearAllPoints()
+      for _, point in ipairs(display.VirtuousHeaderPoints) do note:SetPoint(unpack(point)) end
+    end
+    return
+  end
   if not display.columnHeaders then return end
   local noteIndex
   for index, info in ipairs(memberList.columnInfo or {}) do

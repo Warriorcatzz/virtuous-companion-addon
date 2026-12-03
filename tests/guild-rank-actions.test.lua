@@ -131,6 +131,8 @@ local function rejects(mutate)
 end
 rejects(function(_, state) state.member[3] = 5 end)
 rejects(function() VirtuousAddonDB.officerTools.authorized = false end)
+rejects(function(addon) function addon:IsGuildMember() return false end end)
+rejects(function(addon) function addon:HasDesktopData() return false end end)
 rejects(function() InCombatLockdown = function() return true end end)
 rejects(function() CanGuildDemote = function() return false end end)
 rejects(function() C_GuildInfo.IsGuildRankAssignmentAllowed = function() return false end end)

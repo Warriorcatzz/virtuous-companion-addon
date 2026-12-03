@@ -72,6 +72,8 @@ function Virtuous:PrepareGuildRankClick(action, mouseButton, down)
     self:Notify(message)
     return false
   end
+  if self.IsGuildMember and not self:IsGuildMember() then return reject("Only Virtuous guild characters can use guild ranks.") end
+  if self.HasDesktopData and not self:HasDesktopData() then return reject("Connect your desktop Companion for guild rank access.") end
   if not (VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true) then
     return reject("Guild rank access is not available.")
   end

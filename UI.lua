@@ -8,6 +8,7 @@ local nativeContentState
 local companionHostWasShown
 local hostReplaced = false
 local activePage = "tickets"
+local lastMemberPage = "tickets"
 local ticketMode = "materials"
 local ticketView = "overview"
 local selectedTicket = nil
@@ -36,10 +37,11 @@ local function applyInset(frame, background)
 end
 
 local TAB_DATA = {
-  tickets = { label = "Tickets", icon = "Interface\\Icons\\INV_Misc_Note_01" },
-  raids = { label = "Raid signups", icon = "Interface\\Icons\\Achievement_GuildPerk_EverybodysFriend" },
+  companion = { label = "Tickets, raid signups and professions", icon = "Interface\\Icons\\Achievement_GuildPerk_EverybodysFriend" },
   officer = { label = "Guild ranks", icon = "Interface\\Icons\\INV_Misc_GroupLooking" },
 }
+
+local NATIVE_TAB_KEYS = { "ChatTab", "RosterTab", "GuildBenefitsTab", "GuildInfoTab", "GuildPreferredPlaySettingsTab" }
 
 local RANK_INDEX = { Officer = 2, ["Loot Council"] = 3, Raider = 4, Trial = 5, Social = 6, Alt = 7 }
 
@@ -123,25 +125,28 @@ local function ticketIsActive(ticket)
   return not TERMINAL_TICKET_STATES[tostring(ticketState(ticket)):lower()]
 end
 
-local function rosterText(signups)
-  local names = {}
-  for _, signup in ipairs(signups or {}) do
-    if signup.characterName then table.insert(names, signup.characterName) end
-    if #names >= 5 then break end
-  end
-  local result = table.concat(names, ", ")
-  if #(signups or {}) > #names then result = result .. string.format(" +%d", #(signups or {}) - #names) end
-  return result ~= "" and result or "No signups yet"
-end
-
 local function raidTime(value)
   return tostring(value or ""):sub(1, 16):gsub("T", " ")
 end
 
 local function setTabState()
   if not window then return end
+  local companionShown = window:IsShown()
   for name, tab in pairs(window.tabs) do
-    tab:SetChecked(name == activePage and window:IsShown())
+    tab:SetChecked(companionShown and (name == "companion" and activePage ~= "officer" or name == "officer" and activePage == "officer"))
+  end
+  if window.memberNavigation then
+    window.memberNavigation:SetShown(activePage ~= "officer")
+    local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
+    for name, control in pairs(window.memberButtons) do control:SetEnabled(name ~= activePage and (name ~= "tickets" or desktop)) end
+  end
+  -- Companion replaces the content without changing Blizzard's display mode.
+  -- Its previous tab must stop looking selected while our page is active.
+  if companionShown and guildFrameRoot then
+    for _, name in ipairs(NATIVE_TAB_KEYS) do
+      local tab = guildFrameRoot[name]
+      if tab then tab:SetChecked(false) end
+    end
   end
 end
 
@@ -170,9 +175,10 @@ end
 local function refreshSideTabVisibility()
   if not window or not window.tabs then return end
   local hiddenByPopup = memberDetailShown()
-  local authorized = VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true
-  window.tabs.tickets:SetShown(not hiddenByPopup)
-  window.tabs.raids:SetShown(not hiddenByPopup)
+  hiddenByPopup = hiddenByPopup or (Virtuous.IsGuildMember and not Virtuous:IsGuildMember())
+  local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
+  local authorized = desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true
+  window.tabs.companion:SetShown(not hiddenByPopup)
   window.tabs.officer:SetShown(not hiddenByPopup and authorized)
   anchorTabs(guildFrameRoot)
 end
@@ -295,7 +301,14 @@ local function showTicketView(view)
 end
 
 local function showPage(name)
+  if Virtuous.IsGuildMember and not Virtuous:IsGuildMember() then return end
+  local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
+  if name == "companion" then name = lastMemberPage end
+  if not window.pages[name] then name = "raids" end
+  if name == "officer" and not (desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true) then name = lastMemberPage end
+  if not desktop and name == "tickets" then name = "raids" end
   activePage = name
+  if name ~= "officer" then lastMemberPage = name end
   for pageName, page in pairs(window.pages) do page:SetShown(pageName == name) end
   replaceNativeHost()
   window:Show()
@@ -309,11 +322,14 @@ local function showPage(name)
   end
 end
 
-local function hideCompanion()
+local function hideCompanion(refreshNativeTabs)
   if window then
     window:Hide()
     restoreNativeHost()
     setTabState()
+    -- Clicking the previous native tab can leave SetDisplayMode unchanged,
+    -- so Blizzard may skip its usual refresh. Restore its checked state here.
+    if refreshNativeTabs ~= false and guildFrameRoot and guildFrameRoot.UpdateCommunitiesTabs then guildFrameRoot:UpdateCommunitiesTabs() end
   end
 end
 
@@ -414,25 +430,33 @@ end
 
 local function refreshRaids()
   local page = window.pages.raids
+  local raids = Virtuous.VisibleRaids and Virtuous:VisibleRaids() or VirtuousAddonDB.raids or {}
   local needsFeralRole = false
   for _, row in ipairs(page.rows) do row:Hide() end
-  page.empty:SetShown(#(VirtuousAddonDB.raids or {}) == 0)
-  for index, raid in ipairs(VirtuousAddonDB.raids or {}) do
+  page.empty:SetShown(#raids == 0)
+  for index, raid in ipairs(raids) do
     if index > #page.rows then break end
     local row = page.rows[index]
     row.raid = raid
     row.title:SetText(tostring(raid.title or "Raid"))
     row.team:SetText(tostring(raid.teamName or raid.team or "Assigned team"))
-    row.meta:SetText(raidTime(raid.startsAt) .. "  |  " .. tostring(#(raid.signups or {})) .. " signed")
-    row.roster:SetText(rosterText(raid.signups))
-    row.character:SetText(raid.signupCharacterName and ("Your Main: " .. raid.signupCharacterName) or "No Main assigned for this team")
+    row.meta:SetText(raidTime(raid.startsAt))
+    row.character:SetText(raid.guildShared and "Connect your desktop Companion to check your signup." or (raid.signupCharacterName and ("Your Main: " .. raid.signupCharacterName) or "No Main assigned for this team"))
     row.character:SetTextColor(unpack(raid.signupCharacterName and COLORS.green or COLORS.muted))
-    if raid.mySignup then
-      row.status:SetText("Signed: " .. tostring(raid.mySignup.status or "available"))
+    if raid.guildShared then
+      row.status:SetText("Your status unavailable")
+      row.status:SetTextColor(unpack(COLORS.muted))
+      row.action:SetText("Sign up")
+      row.action:SetEnabled(false)
+    elseif raid.mySignup then
+      local status = raid.mySignup.status or "available"
+      row.status:SetText(status == "available" and "Signed up" or ("Signed up: " .. tostring(status)))
+      row.status:SetTextColor(unpack(COLORS.green))
       row.action:SetText("Withdraw")
       row.action:SetEnabled(true)
     else
-      row.status:SetText("Not signed")
+      row.status:SetText("Not signed up")
+      row.status:SetTextColor(unpack(COLORS.muted))
       row.action:SetText("Sign up")
       row.action:SetEnabled(raid.signupCharacterId ~= nil)
     end
@@ -571,24 +595,411 @@ end
 
 local function refreshTabVisibility()
   if not window then return end
-  local authorized = VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true
-  if not authorized and activePage == "officer" then activePage = "tickets"; window.pages.officer:Hide() end
+  local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
+  local authorized = desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true
+  local nextPage = activePage
+  if not desktop and (activePage == "tickets" or activePage == "officer") then nextPage = "raids"
+  elseif not authorized and activePage == "officer" then nextPage = "tickets" end
+  if nextPage ~= activePage then
+    activePage = nextPage
+    for name, page in pairs(window.pages) do page:SetShown(name == activePage) end
+    setTabState()
+  end
   refreshSideTabVisibility()
+end
+
+local function displayText(value)
+  return (tostring(value or ""):gsub("|", "||"))
+end
+
+local function refreshProfessions()
+  local page = window.pages.professions
+  if not page or not page.rows or not page:IsShown() then return end
+  local professions = Virtuous.GetCharacterProfessions and Virtuous:GetCharacterProfessions() or {}
+  local own = {}
+  for _, profession in ipairs(professions) do
+    own[#own + 1] = displayText(profession.name) .. string.format(" %d/%d", profession.rank or 0, profession.maxRank or 0)
+  end
+  page.own:SetText(#own > 0 and table.concat(own, "   /   ") or "Your professions are still loading.")
+  local catalogue = VirtuousAddonDB.professionCatalogue
+  page.credit:SetShown(type(catalogue) == "table" and catalogue.sourceUrl ~= nil)
+  local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
+  page.help:SetText(not desktop and "Connect your desktop Companion to refresh guild crafters." or (Virtuous.ProfessionStatus and Virtuous:ProfessionStatus() or "Learned recipes are pulled automatically; reload or log out to share them."))
+  if page.search.placeholder then page.search.placeholder:SetShown(page.search:GetText() == "") end
+
+  local selected = page.selectedRecipe
+  page.browse:SetShown(selected == nil)
+  page.detail:SetShown(selected ~= nil)
+  if selected then
+    local crafters = Virtuous.GetProfessionCrafters and Virtuous:GetProfessionCrafters(selected) or selected.crafters or {}
+    local capacity = page.detail.visibleRows or #page.detail.rows
+    local pageSize = math.max(1, capacity)
+    local pages = math.max(1, math.ceil(#crafters / pageSize))
+    page.crafterPage = math.max(0, math.min(page.crafterPage or 0, pages - 1))
+    page.detail.title:SetText(displayText(selected.itemName or selected.name))
+    page.detail.meta:SetText(displayText((selected.profession or {}).name) .. "  /  " .. string.format("%d guild crafter%s", #crafters, #crafters == 1 and "" or "s"))
+    page.detail.empty:SetShown(#crafters == 0)
+    page.detail.pageText:SetText(string.format("%d / %d", page.crafterPage + 1, pages))
+    page.detail.previous:SetEnabled(page.crafterPage > 0)
+    page.detail.next:SetEnabled(page.crafterPage + 1 < pages)
+    for index, row in ipairs(page.detail.rows) do
+      local crafter = index <= capacity and crafters[page.crafterPage * pageSize + index] or nil
+      row:SetShown(crafter ~= nil)
+      if crafter then
+        row.character:SetText(displayText(crafter.characterName) .. (crafter.isCurrentCharacter and " (you)" or ""))
+        row.discord:SetText(displayText(crafter.discordName or "Discord name unavailable"))
+      end
+    end
+    return
+  end
+
+  local filters = page.filters
+  local options = Virtuous.GetProfessionFilterOptions and Virtuous:GetProfessionFilterOptions() or {}
+  for key, control in pairs(page.filterControls) do
+    local values = options[control.optionsKey] or {}
+    local chosen
+    for _, option in ipairs(values) do if option.value == filters[key] then chosen = option; break end end
+    if not chosen and values[1] then chosen = values[1]; filters[key] = chosen.value end
+    local caption = chosen and (chosen.value == "all" and control.emptyLabel or chosen.label) or control.emptyLabel
+    caption = (control.labelPrefix or "") .. caption
+    if control.label then control.label:SetText(caption) else control:SetText(caption) end
+    control.caption = caption
+  end
+  local results = Virtuous.SearchProfessionDirectory and Virtuous:SearchProfessionDirectory(page.search:GetText(), filters) or {}
+  local capacity = page.visibleRows or #page.rows
+  local pageSize = math.max(1, capacity)
+  local pages = math.max(1, math.ceil(#results / pageSize))
+  page.resultPage = math.max(0, math.min(page.resultPage or 0, pages - 1))
+  page.pageText:SetText(string.format("%d / %d", page.resultPage + 1, pages))
+  page.previous:SetEnabled(page.resultPage > 0)
+  page.next:SetEnabled(page.resultPage + 1 < pages)
+  page.summary:SetText(string.format("%d craft%s", #results, #results == 1 and "" or "s"))
+  if page.empty then page.empty:SetShown(#results == 0) end
+  for index, row in ipairs(page.rows) do
+    local recipe = index <= capacity and results[page.resultPage * pageSize + index] or nil
+    row.entry = recipe
+    row:SetShown(recipe ~= nil)
+    if recipe then
+      local count = #(recipe.crafters or {})
+      local canCraft = false
+      for _, crafter in ipairs(recipe.crafters or {}) do
+        if crafter.isCurrentCharacter then canCraft = true; break end
+      end
+      row.recipe:SetText(displayText(recipe.itemName or recipe.name))
+      row.profession:SetText(displayText((recipe.profession or {}).name))
+      row.availability:SetText(canCraft and (count > 1 and string.format("You + %d  >", count - 1) or "You can craft  >") or (count > 0 and string.format("%d available  >", count) or "None recorded"))
+      row.availability:SetTextColor(unpack(count > 0 and COLORS.green or COLORS.muted))
+    end
+  end
+end
+
+local PROFESSION_ROW_HEIGHT = 22
+local function professionText(parent, value, template)
+  local font = parent:CreateFontString(nil, "OVERLAY", template or "GameFontHighlightSmall")
+  font:SetText(value or "")
+  font:SetJustifyH("LEFT")
+  font:SetJustifyV("MIDDLE")
+  font:SetWordWrap(false)
+  font:SetHeight(14)
+  return font
+end
+
+local function layoutProfessionPage(page)
+  local width = math.max(0, page:GetWidth() - 32)
+  local height = page:GetHeight()
+  page.search:SetWidth(math.max(1, width - 152))
+  local gap, usable, left = 6, math.max(0, width - 24), 0
+  for _, column in ipairs({ { "professionId", 0.24 }, { "category", 0.19 }, { "armorType", 0.18 }, { "slot", 0.16 }, { "sort", 0.23 } }) do
+    local control = page.filterControls[column[1]]
+    local size = usable * column[2]
+    control:ClearAllPoints()
+    control:SetPoint("TOPLEFT", page.browse, "TOPLEFT", left, -72)
+    control:SetWidth(size)
+    left = left + size + gap
+  end
+  local craftWidth, professionWidth = width * 0.53, width * 0.25
+  local function columns(row, craftKey, professionKey)
+    row[craftKey]:ClearAllPoints()
+    row[craftKey]:SetPoint("LEFT", row, "LEFT", 8, 0)
+    row[craftKey]:SetWidth(math.max(1, craftWidth - 16))
+    row[professionKey]:ClearAllPoints()
+    row[professionKey]:SetPoint("LEFT", row, "LEFT", craftWidth, 0)
+    row[professionKey]:SetWidth(math.max(1, professionWidth - 8))
+    row.availability:SetWidth(math.max(1, width - craftWidth - professionWidth - 16))
+  end
+  columns(page.tableHeader, "recipe", "profession")
+  for _, row in ipairs(page.rows) do columns(row, "recipe", "profession") end
+  page.visibleRows = math.min(#page.rows, math.max(0, math.floor((height - 141) / PROFESSION_ROW_HEIGHT)))
+  for index, row in ipairs(page.rows) do row:SetShown(index <= page.visibleRows and row.entry ~= nil) end
+  page.detail.visibleRows = math.min(#page.detail.rows, math.max(0, math.floor((height - 134) / PROFESSION_ROW_HEIGHT)))
+end
+
+local function createProfessionPage(page)
+  page:SetClipsChildren(true)
+  local title = professionText(page, "Professions", "GameFontNormalLarge")
+  title:SetPoint("TOPLEFT", 16, -4)
+  title:SetSize(200, 19)
+  page.own = professionText(page, "")
+  page.own:SetPoint("TOPLEFT", 16, -25)
+  page.own:SetPoint("TOPRIGHT", -16, -25)
+  local ownTooltip = CreateFrame("Frame", nil, page)
+  ownTooltip:SetAllPoints(page.own)
+  ownTooltip:EnableMouse(true)
+  ownTooltip:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText("Your professions")
+    GameTooltip:AddLine(page.own:GetText(), 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  ownTooltip:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  page.help = professionText(page, "")
+  page.help:Hide()
+  page.scan = button(page, "Refresh", 96, function()
+    local _, reason = false, "Your profession data is still loading."
+    if Virtuous.PullKnownProfessionRecipes then
+      _, reason = Virtuous:PullKnownProfessionRecipes()
+    elseif Virtuous.ScanProfessions then
+      _, reason = Virtuous:ScanProfessions()
+    end
+    if reason then Virtuous:Notify(reason) end
+    Virtuous:Refresh()
+  end)
+  page.scan:SetHeight(22)
+  page.scan:SetPoint("TOPRIGHT", -16, -2)
+  page.scan:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+    GameTooltip:SetText("Recipe updates")
+    GameTooltip:AddLine(page.help:GetText(), 1, 1, 1, true)
+    GameTooltip:AddLine("Learned recipes are pulled automatically from your character. Your crafts appear immediately; reload or log out to share them with the guild.", 0.72, 0.69, 0.62, true)
+    GameTooltip:Show()
+  end)
+  page.scan:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  page.credit = CreateFrame("Button", nil, page)
+  page.credit:SetSize(150, 20)
+  page.credit:SetPoint("BOTTOMLEFT", 16, 0)
+  local creditText = professionText(page.credit, "Data from ForeverDB.net", "GameFontNormalSmall")
+  creditText:SetAllPoints(page.credit)
+  page.credit:SetScript("OnClick", function()
+    local url = (VirtuousAddonDB.professionCatalogue or {}).sourceUrl or "https://foreverdb.net"
+    StaticPopupDialogs.VIRTUOUS_PROFESSION_SOURCE = {
+      text = "Data from ForeverDB.net\nSelect and copy the source link:", button1 = OKAY or "Okay", hasEditBox = true,
+      OnShow = function(dialog)
+        local box = dialog.editBox or dialog.EditBox
+        if box then box:SetText(url); box:HighlightText(); box:SetFocus() end
+      end,
+      EditBoxOnEscapePressed = function(box) box:GetParent():Hide() end,
+      timeout = 0, whileDead = true, hideOnEscape = true, preferredIndex = 3,
+    }
+    StaticPopup_Show("VIRTUOUS_PROFESSION_SOURCE")
+  end)
+
+  page.browse = CreateFrame("Frame", nil, page)
+  page.browse:SetPoint("TOPLEFT", 16, 0)
+  page.browse:SetPoint("BOTTOMRIGHT", -16, 0)
+  local browse = page.browse
+  page.search = input(browse, false, 1, 22)
+  page.search:SetPoint("TOPLEFT", 0, -44)
+  page.search:SetMaxLetters(120)
+  page.search:SetTextInsets(8, 8, 3, 3)
+  page.search.placeholder = professionText(page.search, "Search crafts or crafters...", "GameFontDisableSmall")
+  page.search.placeholder:SetPoint("LEFT", 8, 0)
+  page.search.placeholder:SetPoint("RIGHT", -8, 0)
+  page.filters = { professionId = "all", category = "all", armorType = "all", slot = "all", availability = "all", sort = "name" }
+  page.filterControls = {}
+  local function filter(key, optionsKey, emptyLabel)
+    local control = CreateFrame("Button", nil, browse, "BackdropTemplate")
+    control:SetSize(1, 22)
+    applyInset(control, COLORS.background)
+    control.label = professionText(control, emptyLabel)
+    control.label:SetPoint("LEFT", 8, 0)
+    control.label:SetPoint("RIGHT", -22, 0)
+    local arrow = professionText(control, "v", "GameFontNormalSmall")
+    arrow:SetPoint("RIGHT", -7, 0)
+    arrow:SetWidth(9)
+    arrow:SetJustifyH("CENTER")
+    control.optionsKey, control.emptyLabel = optionsKey, emptyLabel
+    control.labelPrefix = key == "sort" and "Sort: " or ""
+    control:SetScript("OnClick", function()
+      if not MenuUtil or not MenuUtil.CreateContextMenu then return end
+      MenuUtil.CreateContextMenu(control, function(_, rootDescription)
+        local options = Virtuous.GetProfessionFilterOptions and Virtuous:GetProfessionFilterOptions() or {}
+        for _, entry in ipairs(options[optionsKey] or {}) do
+          local value = entry.value
+          rootDescription:CreateRadio(entry.label, function() return page.filters[key] == value end, function()
+            page.filters[key] = value
+            page.resultPage = 0
+            refreshProfessions()
+          end)
+        end
+      end)
+    end)
+    control:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:SetText(control.caption or emptyLabel)
+      GameTooltip:Show()
+    end)
+    control:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    page.filterControls[key] = control
+  end
+  filter("availability", "availability", "All recipes")
+  page.filterControls.availability:SetPoint("TOPRIGHT", 0, -44)
+  page.filterControls.availability:SetWidth(144)
+  filter("professionId", "professions", "All professions")
+  filter("category", "categories", "All types")
+  filter("armorType", "armorTypes", "All armour")
+  filter("slot", "slots", "All slots")
+  filter("sort", "sort", "Name")
+
+  local function header(parent, y)
+    local frame = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+    frame:SetPoint("TOPLEFT", 0, -y)
+    frame:SetPoint("TOPRIGHT", 0, -y)
+    frame:SetHeight(16)
+    frame:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
+    frame:SetBackdropColor(0.13, 0.12, 0.10, 0.8)
+    return frame
+  end
+  page.tableHeader = header(browse, 98)
+  page.tableHeader.recipe = professionText(page.tableHeader, "CRAFT", "GameFontNormalSmall")
+  page.tableHeader.profession = professionText(page.tableHeader, "PROFESSION", "GameFontNormalSmall")
+  page.tableHeader.availability = professionText(page.tableHeader, "GUILD CRAFTERS", "GameFontNormalSmall")
+  page.tableHeader.availability:SetPoint("RIGHT", -8, 0)
+  page.tableHeader.availability:SetWidth(112)
+  page.tableHeader.availability:SetJustifyH("RIGHT")
+  browse.viewport = CreateFrame("Frame", nil, browse)
+  browse.viewport:SetPoint("TOPLEFT", 0, -115)
+  browse.viewport:SetPoint("BOTTOMRIGHT", 0, 26)
+  browse.viewport:SetClipsChildren(true)
+  page.empty = professionText(browse.viewport, "No matching crafts. Change the search or filters.")
+  page.empty:SetPoint("TOPLEFT", 8, -8)
+  page.empty:SetPoint("TOPRIGHT", -8, -8)
+  page.rows = {}
+  local function stripedRow(parent, index)
+    local row = CreateFrame("Button", nil, parent, "BackdropTemplate")
+    row:SetPoint("TOPLEFT", 0, -(index - 1) * PROFESSION_ROW_HEIGHT)
+    row:SetPoint("TOPRIGHT", 0, -(index - 1) * PROFESSION_ROW_HEIGHT)
+    row:SetHeight(PROFESSION_ROW_HEIGHT)
+    row:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8" })
+    row:SetBackdropColor(0.08, 0.075, 0.06, index % 2 == 1 and 0.75 or 0.25)
+    row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+    return row
+  end
+  for index = 1, 12 do
+    local row = stripedRow(browse.viewport, index)
+    row.recipe, row.profession = professionText(row, ""), professionText(row, "")
+    row.profession:SetTextColor(unpack(COLORS.muted))
+    row.availability = professionText(row, "")
+    row.availability:SetPoint("RIGHT", -8, 0)
+    row.availability:SetWidth(112)
+    row.availability:SetJustifyH("RIGHT")
+    row:SetScript("OnClick", function()
+      if row.entry then page.selectedRecipe = row.entry; page.crafterPage = 0; refreshProfessions() end
+    end)
+    row:SetScript("OnEnter", function(self)
+      local recipe = row.entry
+      if not recipe then return end
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:SetText(displayText(recipe.itemName or recipe.name))
+      local meta = { displayText((recipe.profession or {}).name) }
+      if recipe.armorType then meta[#meta + 1] = displayText(recipe.armorType) end
+      if recipe.slot then meta[#meta + 1] = displayText(recipe.slot) end
+      if recipe.requiredSkill then meta[#meta + 1] = "Skill " .. tostring(recipe.requiredSkill) end
+      GameTooltip:AddLine(table.concat(meta, " / "), 0.72, 0.69, 0.62, true)
+      if recipe.description then GameTooltip:AddLine(displayText(recipe.description), 1, 1, 1, true) end
+      GameTooltip:AddLine("Click to view guild crafters.", 1, 0.82, 0.2)
+      GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    page.rows[index] = row
+  end
+  local function pager(parent, target, key)
+    target.previous = button(parent, "<", 22, function() page[key] = math.max(0, (page[key] or 0) - 1); refreshProfessions() end)
+    target.previous:SetHeight(20)
+    target.previous:SetPoint("BOTTOMRIGHT", -104, 0)
+    target.pageText = professionText(parent, "", "GameFontNormalSmall")
+    target.pageText:SetPoint("BOTTOMRIGHT", -30, 3)
+    target.pageText:SetWidth(68)
+    target.pageText:SetJustifyH("CENTER")
+    target.next = button(parent, ">", 22, function() page[key] = (page[key] or 0) + 1; refreshProfessions() end)
+    target.next:SetHeight(20)
+    target.next:SetPoint("BOTTOMRIGHT", 0, 0)
+  end
+  page.resultPage = 0
+  pager(browse, page, "resultPage")
+  page.summary = professionText(browse, "", "GameFontNormalSmall")
+  page.summary:SetPoint("BOTTOMRIGHT", -140, 3)
+  page.summary:SetWidth(100)
+  page.summary:SetJustifyH("RIGHT")
+  page.summary:SetTextColor(unpack(COLORS.muted))
+  page.search:SetScript("OnTextChanged", function() page.resultPage = 0; refreshProfessions() end)
+
+  local detail = CreateFrame("Frame", nil, page)
+  detail:SetPoint("TOPLEFT", 16, -44)
+  detail:SetPoint("BOTTOMRIGHT", -16, 0)
+  page.detail = detail
+  detail.back = button(detail, "< All crafts", 86, function() page.selectedRecipe = nil; refreshProfessions() end)
+  detail.back:SetHeight(22)
+  detail.back:SetPoint("TOPLEFT", 0, 0)
+  detail.title = professionText(detail, "", "GameFontNormal")
+  detail.title:SetPoint("TOPLEFT", 96, -3)
+  detail.title:SetPoint("TOPRIGHT", 0, -3)
+  detail.title:SetHeight(18)
+  detail.meta = professionText(detail, "")
+  detail.meta:SetPoint("TOPLEFT", 0, -29)
+  detail.meta:SetPoint("TOPRIGHT", 0, -29)
+  detail.meta:SetTextColor(unpack(COLORS.muted))
+  detail.header = header(detail, 47)
+  detail.header.character = professionText(detail.header, "CHARACTER", "GameFontNormalSmall")
+  detail.header.character:SetPoint("LEFT", 8, 0)
+  detail.header.character:SetPoint("RIGHT", detail.header, "CENTER", -8, 0)
+  detail.header.discord = professionText(detail.header, "DISCORD", "GameFontNormalSmall")
+  detail.header.discord:SetPoint("LEFT", detail.header, "CENTER", 8, 0)
+  detail.header.discord:SetPoint("RIGHT", -8, 0)
+  detail.viewport = CreateFrame("Frame", nil, detail)
+  detail.viewport:SetPoint("TOPLEFT", 0, -64)
+  detail.viewport:SetPoint("BOTTOMRIGHT", 0, 26)
+  detail.viewport:SetClipsChildren(true)
+  detail.empty = professionText(detail.viewport, "No guild crafter has recorded this recipe yet.")
+  detail.empty:SetPoint("TOPLEFT", 8, -8)
+  detail.empty:SetPoint("TOPRIGHT", -8, -8)
+  detail.rows = {}
+  for index = 1, 12 do
+    local row = stripedRow(detail.viewport, index)
+    row.character, row.discord = professionText(row, ""), professionText(row, "")
+    row.character:SetPoint("LEFT", 8, 0)
+    row.character:SetPoint("RIGHT", row, "CENTER", -8, 0)
+    row.discord:SetPoint("LEFT", row, "CENTER", 8, 0)
+    row.discord:SetPoint("RIGHT", -8, 0)
+    detail.rows[index] = row
+  end
+  pager(detail, detail, "crafterPage")
+  page:SetScript("OnSizeChanged", function() layoutProfessionPage(page); refreshProfessions() end)
+  layoutProfessionPage(page)
 end
 
 function Virtuous:Refresh()
   if not window then return end
+  if self.IsGuildMember and not self:IsGuildMember() then
+    hideCompanion()
+    refreshSideTabVisibility()
+    return
+  end
   refreshTabVisibility()
   window.status:SetText(self:SyncSummary() .. string.format("  |  %d queued locally", self:PendingCount()))
   refreshTicketOverview()
   refreshTicketDetail()
   refreshRaids()
+  refreshProfessions()
   refreshOfficer()
 end
 
 local function visibleBlizzardTabs(frame)
   local visible = {}
-  for _, tab in ipairs({ frame.ChatTab, frame.RosterTab, frame.GuildBenefitsTab, frame.GuildInfoTab, frame.GuildPreferredPlaySettingsTab }) do
+  -- Optional native tabs differ between clients. Do not iterate a sparse
+  -- frame array: an absent earlier tab would skip every later one.
+  for _, key in ipairs(NATIVE_TAB_KEYS) do
+    local tab = frame[key]
     if tab and tab:IsShown() then table.insert(visible, tab) end
   end
   return visible
@@ -622,7 +1033,7 @@ anchorTabs = function(frame)
   -- Custom tabs need a little more breathing room than Blizzard's tightly
   -- packed native strip, especially when the checked border is visible.
   local step = blizzardTabStep(frame)
-  for _, name in ipairs({ "tickets", "raids", "officer" }) do
+  for _, name in ipairs({ "companion", "officer" }) do
     local tab = window.tabs[name]
     if tab:IsShown() then
       tab:ClearAllPoints()
@@ -665,7 +1076,18 @@ local function loadCommunities()
   return CommunitiesFrame
 end
 
+local function refreshCommunitiesTabs()
+  anchorTabs(guildFrameRoot)
+  if window and window:IsShown() then
+    replaceNativeHost()
+    hideNativeGuildContent()
+  end
+  -- Blizzard rechecks its current display-mode tab during every refresh.
+  setTabState()
+end
+
 function Virtuous:CreateWindow()
+  if self.IsGuildMember and not self:IsGuildMember() then return false end
   if window then return true end
   local guildFrame = loadCommunities()
   if not guildFrame then return false end
@@ -689,7 +1111,7 @@ function Virtuous:CreateWindow()
   suppressNativeOnShow(CommunitiesFrameGuildDetailsFrame)
   for _, child in ipairs({ companionHost:GetChildren() }) do suppressNativeOnShow(child) end
 
-  window.tabs = { tickets = createSideTab(guildFrame, "tickets"), raids = createSideTab(guildFrame, "raids"), officer = createSideTab(guildFrame, "officer") }
+  window.tabs = { companion = createSideTab(guildFrame, "companion"), officer = createSideTab(guildFrame, "officer") }
   window.tabs.officer:Hide()
   for _, detailFrame in ipairs(memberDetailFrames()) do
     if detailFrame.HookScript and not detailFrame.VirtuousTabVisibilityHook then
@@ -713,34 +1135,43 @@ function Virtuous:CreateWindow()
   end)
   window.nativeTabAnchor = lastBlizzardTab(guildFrame)
   anchorTabs(guildFrame)
-  for _, tab in ipairs({ guildFrame.ChatTab, guildFrame.RosterTab, guildFrame.GuildBenefitsTab, guildFrame.GuildInfoTab, guildFrame.GuildPreferredPlaySettingsTab }) do
+  for _, key in ipairs(NATIVE_TAB_KEYS) do
+    local tab = guildFrame[key]
     if tab and tab.HookScript then
       -- Release the native panes before Blizzard handles the click, so its
       -- selected guild page becomes the sole content again.
-      tab:HookScript("OnMouseDown", hideCompanion)
-      tab:HookScript("OnClick", hideCompanion)
+      -- UpdateCommunitiesTabs hides and re-shows every native tab. Doing that
+      -- during mouse-down cancels the pressed button's pending native click.
+      tab:HookScript("OnMouseDown", function() hideCompanion(false) end)
+      tab:HookScript("OnClick", function() hideCompanion() end)
     end
   end
   if guildFrame.UpdateCommunitiesTabs and hooksecurefunc then
-    hooksecurefunc(guildFrame, "UpdateCommunitiesTabs", function()
-      anchorTabs(guildFrame)
-      if window and window:IsShown() then
-        replaceNativeHost()
-        hideNativeGuildContent()
-      end
-    end)
+    hooksecurefunc(guildFrame, "UpdateCommunitiesTabs", refreshCommunitiesTabs)
   end
 
   local brand = label(window, "VIRTUOUS COMPANION", 16, -11, "GameFontNormalSmall")
   brand:SetTextColor(unpack(COLORS.gold))
+  window.memberNavigation = CreateFrame("Frame", nil, window)
+  window.memberNavigation:SetPoint("TOPLEFT", 16, -28)
+  window.memberNavigation:SetPoint("TOPRIGHT", -16, -28)
+  window.memberNavigation:SetHeight(24)
+  window.memberButtons = {}
+  for index, entry in ipairs({ { "tickets", "Tickets", 84 }, { "raids", "Raid signups", 116 }, { "professions", "Professions", 108 } }) do
+    local name = entry[1]
+    local control = button(window.memberNavigation, entry[2], entry[3], function() showPage(name) end)
+    if index == 1 then control:SetPoint("LEFT", 0, 0)
+    else control:SetPoint("LEFT", window.memberButtons[index == 2 and "tickets" or "raids"], "RIGHT", 8, 0) end
+    window.memberButtons[name] = control
+  end
   window.status = window:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   window.status:SetPoint("BOTTOMLEFT", 16, 9)
   window.status:SetTextColor(unpack(COLORS.muted))
 
   window.pages = {}
-  for _, name in ipairs({ "tickets", "raids", "officer" }) do
+  for _, name in ipairs({ "tickets", "raids", "professions", "officer" }) do
     local page = CreateFrame("Frame", nil, window)
-    page:SetPoint("TOPLEFT", 0, -22)
+    page:SetPoint("TOPLEFT", 0, name == "officer" and -22 or -57)
     page:SetPoint("BOTTOMRIGHT", 0, 23)
     page:SetFrameLevel(205)
     window.pages[name] = page
@@ -942,7 +1373,7 @@ function Virtuous:CreateWindow()
 
   local raids = window.pages.raids
   label(raids, "Raid signups", 16, -7, "GameFontNormalLarge")
-  local raidHelp = label(raids, "Upcoming raids are filtered by your database-assigned teams. Your assigned Main is used for signup.", 16, -30, "GameFontHighlightSmall")
+  local raidHelp = label(raids, "Check your signup status for each raid.", 16, -30, "GameFontHighlightSmall")
   raidHelp:SetTextColor(unpack(COLORS.muted))
   raids.feral = CreateFrame("Frame", nil, raids)
   raids.feral:SetSize(226, 24)
@@ -952,14 +1383,14 @@ function Virtuous:CreateWindow()
   tank:SetPoint("LEFT", 70, 0)
   local melee = button(raids.feral, "Melee", 58, function() feralRole = "Melee"; Virtuous:Notify("Feral role set to Melee.") end)
   melee:SetPoint("LEFT", 133, 0)
-  raids.empty = label(raids, "No upcoming raids were delivered by the last sync.", 28, -104, "GameFontHighlight")
+  raids.empty = label(raids, "Waiting for raid data from your desktop Companion or a guild member.", 28, -104, "GameFontHighlight")
   raids.empty:SetTextColor(unpack(COLORS.muted))
   raids.rows = {}
   for index = 1, 3 do
     local row = CreateFrame("Frame", nil, raids, "BackdropTemplate")
-    row:SetPoint("TOPLEFT", 16, -62 - ((index - 1) * 88))
-    row:SetPoint("TOPRIGHT", raids, "TOPRIGHT", -16, -62 - ((index - 1) * 88))
-    row:SetHeight(82)
+    row:SetPoint("TOPLEFT", 16, -54 - ((index - 1) * 82))
+    row:SetPoint("TOPRIGHT", raids, "TOPRIGHT", -16, -54 - ((index - 1) * 82))
+    row:SetHeight(76)
     applyInset(row)
     row.title = label(row, "", 12, -8, "GameFontHighlight")
     row.team = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -968,11 +1399,8 @@ function Virtuous:CreateWindow()
     row.meta = label(row, "", 12, -29, "GameFontNormalSmall")
     row.meta:SetTextColor(unpack(COLORS.muted))
     row.character = label(row, "", 12, -49, "GameFontHighlightSmall")
-    row.roster = label(row, "", 245, -49, "GameFontHighlightSmall")
-    row.roster:SetWidth(230)
-    row.roster:SetJustifyH("LEFT")
     row.status = row:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    row.status:SetPoint("BOTTOMRIGHT", -101, 12)
+    row.status:SetPoint("TOPRIGHT", -12, -29)
     row.status:SetTextColor(unpack(COLORS.green))
     row.action = button(row, "Sign up", 82, function()
       local action = row.raid and row.raid.mySignup and "withdraw" or "signup"
@@ -983,6 +1411,8 @@ function Virtuous:CreateWindow()
     raids.rows[index] = row
   end
 
+  createProfessionPage(window.pages.professions)
+
   window:Hide()
   showTicketView("overview")
   self:Refresh()
@@ -990,6 +1420,7 @@ function Virtuous:CreateWindow()
 end
 
 function Virtuous:Toggle()
+  if self.IsGuildMember and not self:IsGuildMember() then self:Notify("Virtuous Companion is only available on characters in the Virtuous guild."); return end
   if not self:CreateWindow() then self:Notify("The Guild & Communities window is not available in this client."); return end
   local guildFrame = window:GetParent()
   if not guildFrame:IsShown() and ToggleGuildFrame then ToggleGuildFrame() end

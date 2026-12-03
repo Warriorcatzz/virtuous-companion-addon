@@ -15,7 +15,7 @@ class PackageTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         filename = Path(temporary.name) / "addon.zip"
-        names = ["VirtuousCompanion.toc", "Core.lua", "Bridge.lua", "DiscordRoster.lua", "GuildRanks.lua", "UI.lua"]
+        names = ["VirtuousCompanion.toc", "Core.lua", "Bridge.lua", "GuildSharing.lua", "DiscordRoster.lua", "GuildRanks.lua", "Professions.lua", "UI.lua"]
         with zipfile.ZipFile(filename, "w") as archive:
             for name in names:
                 if name == omit:
