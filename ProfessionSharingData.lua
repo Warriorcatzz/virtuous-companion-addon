@@ -8,9 +8,9 @@ local categories = { armor = true, weapon = true, consumable = true, enchant = t
 local recipeFields = { "name", "itemName", "category", "armorType", "slot", "description" }
 local numberFields = { "itemId", "itemClassId", "itemSubclassId", "inventoryType", "quality", "requiredSkill" }
 local metadataFields = { "name", "itemName", "category", "armorType", "slot", "description", "itemId", "itemClassId", "itemSubclassId", "inventoryType", "quality", "requiredSkill", "professionName" }
-local records, generation, dirty, job = {}, 0, true, nil
+local records, generation, localRevision, dirty, job = {}, 0, 0, true, nil
 local acceptedDuringBuild = {}
-local rememberedScope, rememberedBuild, rememberedStore, sourceDirectory, sourceScans, sourceSync
+local rememberedScope, rememberedBuild, rememberedStore, sourceDirectory, sourceScans, sourcePeerScans, sourceSync
 local recipeCount, characterCount, guildAliases = 0, 0, nil
 local cacheBytes, cacheFacts, byteCosts, factCosts, budgetReady, capacityReached = 0, 0, {}, {}, false, false
 local visible, visibleGeneration, visibleSource
@@ -111,16 +111,27 @@ local function guildStore()
     guildAliases = nil
     records, job, dirty = {}, nil, true
     acceptedDuringBuild = {}
-    visible, visibleGeneration, sourceDirectory, sourceScans, sourceSync = nil, nil, nil, nil, nil
+    visible, visibleGeneration, sourceDirectory, sourceScans, sourcePeerScans, sourceSync = nil, nil, nil, nil, nil, nil
     generation = generation + 1
   end
   return shared
 end
 local function scopedDesktop()
-  local metadata = VirtuousAddonDB.professionCatalogue
-  local buildMatches = type(metadata) ~= "table" or metadata.build == nil or tostring(metadata.build) == currentBuild()
-  return buildMatches and Virtuous.HasDesktopData and Virtuous:HasDesktopData() and Virtuous.GuildScopeMatches and
+  -- An older catalogue still supplies recipe IDs to query against the live
+  -- client's spell book. Only a build-matched complete local catalogue may
+  -- authorize negative automatic observations (enforced by Professions.lua).
+  return Virtuous.HasDesktopData and Virtuous:HasDesktopData() and Virtuous.GuildScopeMatches and
     Virtuous:GuildScopeMatches(VirtuousAddonDB.professionDirectoryGuildScope, VirtuousAddonDB.professionDirectoryGuildIdentity)
+end
+
+-- Display realm and club metadata can arrive at different times on two guild
+-- clients. The native player server is stable before either of those APIs.
+-- Keep the actual source scope in each record so a known conflicting club is
+-- still rejected when records are decoded.
+function Virtuous:ProfessionSharingWireScope()
+  local identity = self.GuildIdentity and self:GuildIdentity()
+  if identity and identity.server then return "virtuous@server-" .. identity.server end
+  return self:GuildScope()
 end
 local function canonicalName(value)
   if not guildAliases then
@@ -149,8 +160,14 @@ local function canonicalRealm(value)
   end
   return realm
 end
-local function characterKey(name, realm, professionId)
-  return "c:" .. fingerprint(normalized(name) .. "\031" .. canonicalRealm(realm)) .. ":" .. tostring(professionId)
+local function characterRealm(realm, guid)
+  local server = type(guid) == "string" and guid:match("^Player%-(%d+)%-")
+  local identity = Virtuous.GuildIdentity and Virtuous:GuildIdentity()
+  if server and identity and server == identity.server then return "server:" .. server end
+  return canonicalRealm(realm)
+end
+local function characterKey(name, realm, professionId, wireValue)
+  return "c:" .. fingerprint(normalized(name) .. "\031" .. (wireValue and realmKey(realm) or canonicalRealm(realm))) .. ":" .. tostring(professionId)
 end
 local function recipeKey(professionId, recipeId) return "r:" .. tostring(professionId) .. ":" .. tostring(recipeId) end
 local function copyRecipe(source, updatedAt, sourceRank)
@@ -201,7 +218,9 @@ local function writer()
 end
 local function encode(shared, kind, value)
   local put, finish = writer()
-  put(1); put(shared.scope); put(shared.build); put(kind)
+  -- The same facts must have the same digest on clients whose late guild
+  -- metadata currently exposes different display-realm/club aliases.
+  put(1); put(Virtuous:ProfessionSharingWireScope() or shared.scope); put(shared.build); put(kind)
   if kind == "r" then
     put(value.profession.id); put(value.id); put(value.updatedAt); put(value.profession.name)
     for _, field in ipairs(recipeFields) do put(value[field]) end
@@ -239,9 +258,21 @@ local function reader(payload)
   end
   return get, number, function() assert(cursor == #payload + 1, "Unexpected profession fields") end
 end
-local function decode(shared, key, payload)
+local function decode(shared, key, payload, sender)
   local get, number, finish = reader(payload)
-  assert(number(1, 1) == 1 and get(100) == shared.scope and get(120) == shared.build, "Profession scope/build mismatch")
+  assert(number(1, 1) == 1, "Profession schema mismatch")
+  local remoteScope = get(100)
+  local compatible = remoteScope == shared.scope or
+    (Virtuous.GuildScopeMatches and Virtuous:GuildScopeMatches(remoteScope))
+  if not compatible and Virtuous.GuildIdentity and Virtuous.GuildPeerIdentity and Virtuous:GuildPeerIdentity(sender) then
+    local identity = Virtuous:GuildIdentity()
+    local remoteClub = remoteScope:match("^virtuous@club%-(.+)$")
+    -- The current guild channel already verified this sender. A newly logged
+    -- client may not have its guild club yet; do not mistake that unknown for
+    -- a known different club. Once both are known, mismatches stay rejected.
+    compatible = identity and remoteClub and not identity.club
+  end
+  assert(compatible and get(120) == shared.build, "Profession scope/build mismatch")
   local kind, result = get(1), nil
   if kind == "r" then
     local professionId, id, updatedAt = number(1), number(1), number(946684800, time() + 300)
@@ -282,7 +313,10 @@ local function decode(shared, key, payload)
       result.facts[id] = { at = at, known = known }
     end
     assert(size(result.baseKnown) + size(result.facts) <= MAX_FACTS)
-    assert(key == characterKey(name, realm, professionId), "Profession character mismatch")
+    -- Validate exactly the sender's normalized wire identity first. The local
+    -- client may know a display-realm alias that the source has not loaded;
+    -- contextual canonicalization happens only after the record is validated.
+    assert(key == characterKey(name, realm, professionId, true), "Profession character mismatch")
   else error("Unknown profession record") end
   finish()
   return kind, result
@@ -421,6 +455,7 @@ local function dirtyVisible()
 end
 
 function Virtuous:ProfessionSharingChanged()
+  localRevision = localRevision + 1
   dirty, job = true, nil
   guildAliases = nil
   dirtyVisible()
@@ -439,6 +474,7 @@ function Virtuous:GetProfessionSharingRecords()
   return records
 end
 function Virtuous:GetProfessionSharingGeneration() return generation end
+function Virtuous:GetProfessionSharingLocalRevision() return localRevision end
 function Virtuous:ProfessionSharingDataStatus()
   return { bytes = cacheBytes, observations = cacheFacts, capacityReached = capacityReached, ready = budgetReady,
     maximumBytes = MAX_CACHE_BYTES, maximumObservations = MAX_CACHE_FACTS }
@@ -447,10 +483,10 @@ end
 function Virtuous:AcceptProfessionSharingRecord(key, payload, sender)
   local shared = guildStore()
   if not shared or not budgetReady or not clean(key, 80, true) or not clean(tostring(sender or ""), 160) then return false end
-  local ok, kind, candidate = protected(decode, shared, key, payload)
+  local ok, kind, candidate = protected(decode, shared, key, payload, sender)
   if not ok then return false end
   if kind == "c" then
-    candidate.name, candidate.realm = canonicalName(candidate.name), canonicalRealm(candidate.realm)
+    candidate.name, candidate.realm = canonicalName(candidate.name), characterRealm(candidate.realm, candidate.guid)
     key = characterKey(candidate.name, candidate.realm, candidate.profession.id)
   end
   for _ = 1, 3 do
@@ -491,6 +527,7 @@ function Virtuous:AcceptProfessionSharingRecord(key, payload, sender)
         acceptedDuringBuild[key] = true
         shared.receivedFrom = tostring(sender or ""):gsub("|", "||")
         dirtyVisible()
+        if kind == "r" and self.ScheduleProfessionRecipePull then self:ScheduleProfessionRecipePull() end
         if self.ProfessionSharingRefreshNeeded then self:ProfessionSharingRefreshNeeded() end
       end
       return true, changed
@@ -518,7 +555,7 @@ local function newCharacter(name, realm, guid, discordName, profession, at)
     or type(profession) ~= "table" or not integer(profession.id, 1) or not clean(profession.name, 100, true)
     or not integer(profession.rank or 0, 0, 10000) or not integer(profession.maxRank or 0, 0, 10000)
     or (profession.rank or 0) > (profession.maxRank or 0) or not validTime(at) then return nil end
-  return { name = canonicalName(name), realm = canonicalRealm(realm), guid = guid, discordName = discordName,
+  return { name = canonicalName(name), realm = characterRealm(realm, guid), guid = guid, discordName = discordName,
     profession = { id = profession.id, name = profession.name, rank = profession.rank or 0, maxRank = profession.maxRank or 0 },
     metaAt = at, completeAt = 0, removed = false, baseKnown = {}, facts = {} }
 end
@@ -544,7 +581,7 @@ local function prepare(shared)
   for _, oldKey in ipairs(keys(shared.characters)) do
     local previous = shared.characters[oldKey]
     if previous then
-    local name, realm = canonicalName(previous.name), canonicalRealm(previous.realm)
+    local name, realm = canonicalName(previous.name), characterRealm(previous.realm, previous.guid)
     local newKey = characterKey(name, realm, previous.profession.id)
     if newKey ~= oldKey then
       local moved = clone(previous); moved.name, moved.realm = name, realm
@@ -605,7 +642,8 @@ local function prepare(shared)
   -- scans can establish new negative observations or unlearn tombstones.
   local guid = UnitGUID and UnitGUID("player")
   local mine = guid and (VirtuousAddonDB.professionScans or {})[guid] or {}
-  for _, scan in pairs(mine or {}) do
+  local peerMine = guid and (VirtuousAddonDB.professionPeerScans or {})[guid] or {}
+  local function addScan(scan, positiveOnly)
     local who, profession, at = scan.character, scan.profession, epoch(scan.scannedAt)
     local partial = scan.complete == false and type(scan.checkedRecipeIds) == "table" and type(scan.catalogueVersion) == "string"
     local character = who and who.guid == guid and (not scan.build or scan.build == shared.build) and (scan.complete == true or partial) and at and
@@ -622,7 +660,12 @@ local function prepare(shared)
         end
         coroutine.yield()
       end
-      if scan.complete == true then
+      if positiveOnly then
+        -- Peer catalogue candidates establish only explicit native positives.
+        -- They do not prove that the local recipe list was complete, and an
+        -- existing newer native removal remains authoritative in mergeData.
+        for id in pairs(positives) do character.facts[id] = { at = at, known = true } end
+      elseif scan.complete == true then
         character.completeAt, character.removed = at, scan.removed == true
         if not character.removed then character.baseKnown = positives end
       elseif #scan.checkedRecipeIds <= MAX_FACTS then
@@ -635,6 +678,10 @@ local function prepare(shared)
       if character then mergeData(shared, "c", characterKey(character.name, character.realm, profession.id), character) end
     end
     coroutine.yield()
+  end
+  for _, scan in pairs(mine or {}) do addScan(scan, false) end
+  for _, scan in pairs(peerMine or {}) do
+    if scan.positiveOnly == true then addScan(scan, true) end
   end
   local replacement = {}
   acceptedDuringBuild = {}
@@ -669,8 +716,9 @@ end
 function Virtuous:PrepareProfessionSharingStep(limit)
   local shared = guildStore()
   if not shared then return true end
-  if sourceDirectory ~= VirtuousAddonDB.professionDirectory or sourceScans ~= VirtuousAddonDB.professionScans or sourceSync ~= VirtuousAddonDB.lastSyncAt then
-    sourceDirectory, sourceScans, sourceSync = VirtuousAddonDB.professionDirectory, VirtuousAddonDB.professionScans, VirtuousAddonDB.lastSyncAt
+  if sourceDirectory ~= VirtuousAddonDB.professionDirectory or sourceScans ~= VirtuousAddonDB.professionScans or
+    sourcePeerScans ~= VirtuousAddonDB.professionPeerScans or sourceSync ~= VirtuousAddonDB.lastSyncAt then
+    sourceDirectory, sourceScans, sourcePeerScans, sourceSync = VirtuousAddonDB.professionDirectory, VirtuousAddonDB.professionScans, VirtuousAddonDB.professionPeerScans, VirtuousAddonDB.lastSyncAt
     dirty, job = true, nil
   end
   if dirty and not job then dirty = false; job = coroutine.create(function() prepare(shared) end) end
@@ -728,7 +776,7 @@ function Virtuous:VisibleProfessionDirectory()
   end
   local resolvedCharacters = {}
   for _, character in pairs(shared.characters) do
-    local name, realm = canonicalName(character.name), canonicalRealm(character.realm)
+    local name, realm = canonicalName(character.name), characterRealm(character.realm, character.guid)
     local key = characterKey(name, realm, character.profession.id)
     local value = character
     if name ~= character.name or realm ~= character.realm then value = clone(character); value.name, value.realm = name, realm end

@@ -97,14 +97,24 @@ local function unchanged(code)
   assert(not addon:PullKnownProfessionRecipes() and VirtuousAddonDB.professionScanStatus.code == code)
   assert(mine()["202"] == engineering and mine()["186"] == mining, "An incomplete pull must preserve every profession")
 end
-VirtuousAddonDB.professionCatalogue.build = "1.60.1.1"; unchanged("catalogue_build")
+local function positiveOnly()
+  assert(addon:PullKnownProfessionRecipes())
+  assert(mine()["202"] == engineering and mine()["186"] == mining, "Unsafe negative coverage must preserve authenticated snapshots")
+  local peer = VirtuousAddonDB.professionPeerScans[guid]
+  assert(peer and peer["202"].positiveOnly and #peer["202"].checkedRecipeIds == #peer["202"].recipes)
+end
+VirtuousAddonDB.professionCatalogue.build = "1.60.1.1"; positiveOnly()
 VirtuousAddonDB.professionCatalogue.build = "1.60.1.71139"
-VirtuousAddonDB.professionCatalogue.recipeCount = 7; unchanged("catalogue_pending")
+VirtuousAddonDB.professionCatalogue.recipeCount = 7; positiveOnly()
 VirtuousAddonDB.professionCatalogue.recipeCount = 5
 listReady = false; unchanged("spells_not_ready"); listReady = true
-ready = false; unchanged("spells_not_ready"); ready = true
-invalidId = 2657; unchanged("spells_not_ready"); invalidId = nil
-errorId = 2657; unchanged("spells_not_ready"); errorId = nil
+ready = false; positiveOnly(); ready = true
+invalidId = 2657
+assert(addon:PullKnownProfessionRecipes() and mine()["186"] == mining, "A loading Mining query does not block ready Engineering")
+engineering, invalidId = mine()["202"], nil
+errorId = 2657
+assert(addon:PullKnownProfessionRecipes() and mine()["186"] == mining)
+engineering, errorId = mine()["202"], nil
 local nativeKnown = C_SpellBook.IsSpellKnown
 C_SpellBook.IsSpellKnown = nil; unchanged("spell_api_unavailable"); C_SpellBook.IsSpellKnown = nativeKnown
 

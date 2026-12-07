@@ -642,8 +642,7 @@ local function refreshProfessions()
   page.own:SetText(#own > 0 and table.concat(own, "   /   ") or "Your professions are still loading.")
   local catalogue = VirtuousAddonDB.professionCatalogue
   page.credit:SetShown(type(catalogue) == "table" and catalogue.sourceUrl ~= nil)
-  local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
-  page.help:SetText(not desktop and "Connect your desktop Companion to refresh guild crafters." or (Virtuous.ProfessionStatus and Virtuous:ProfessionStatus() or "Learned recipes are pulled automatically; reload or log out to share them."))
+  page.help:SetText(Virtuous.ProfessionStatus and Virtuous:ProfessionStatus() or "Waiting for guild recipe information.")
   if page.search.placeholder then page.search.placeholder:SetShown(page.search:GetText() == "") end
 
   local selected = page.selectedRecipe
@@ -775,7 +774,9 @@ local function createProfessionPage(page)
   page.help:Hide()
   page.scan = button(page, "Refresh", 96, function()
     local _, reason = false, "Your profession data is still loading."
-    if Virtuous.PullKnownProfessionRecipes then
+    if Virtuous.RefreshProfessionRecipes then
+      _, reason = Virtuous:RefreshProfessionRecipes()
+    elseif Virtuous.PullKnownProfessionRecipes then
       _, reason = Virtuous:PullKnownProfessionRecipes()
     elseif Virtuous.ScanProfessions then
       _, reason = Virtuous:ScanProfessions()
@@ -789,7 +790,7 @@ local function createProfessionPage(page)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:SetText("Recipe updates")
     GameTooltip:AddLine(page.help:GetText(), 1, 1, 1, true)
-    GameTooltip:AddLine("Learned recipes are pulled automatically from your character. Your crafts appear immediately; reload or log out to share them with the guild.", 0.72, 0.69, 0.62, true)
+    GameTooltip:AddLine("Learned recipes are checked automatically. Your crafts appear immediately and guild recipe information updates in the background.", 0.72, 0.69, 0.62, true)
     GameTooltip:Show()
   end)
   page.scan:SetScript("OnLeave", function() GameTooltip:Hide() end)
@@ -1005,7 +1006,11 @@ function Virtuous:Refresh()
     return
   end
   refreshTabVisibility()
-  window.status:SetText(self:SyncSummary() .. string.format("  |  %d queued locally", self:PendingCount()))
+  if activePage == "professions" and self.ProfessionStatus then
+    window.status:SetText(self:ProfessionStatus())
+  else
+    window.status:SetText(self:SyncSummary() .. string.format("  |  %d queued locally", self:PendingCount()))
+  end
   refreshTicketOverview()
   refreshTicketDetail()
   refreshRaids()

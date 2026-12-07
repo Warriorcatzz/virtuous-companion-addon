@@ -2,7 +2,7 @@ local _, Virtuous = ...
 local MAX_RECIPES, MAX_CHARACTERS, MAX_PROFESSIONS = 2000, 100, 20
 local open, scanning, initialized, generation, loginReady = false, false, false, 0, false
 local status = "Waiting for your character's learned recipes to load."
-local lastCode, scheduleScan
+local lastCode, scheduleScan, recipePullPending
 
 local function setStatus(code, message, details)
   status, lastCode = message, code
@@ -60,29 +60,36 @@ end
 local function storeSnapshot(profession, recipes, removed, coverage)
   local who = character()
   if not who.guid or not who.name then return false end
-  local scans = VirtuousAddonDB.professionScans
+  -- Positive observations learned from peer candidates stay separate from
+  -- authenticated desktop uploads. A peer list cannot establish coverage.
+  local positiveOnly = coverage and coverage.positiveOnly == true
+  local scans = positiveOnly and VirtuousAddonDB.professionPeerScans or VirtuousAddonDB.professionScans
   if not scans[who.guid] and count(scans) >= MAX_CHARACTERS then return setStatus("storage_full", "Profession storage is full; existing scans were kept.") end
   local mine = scans[who.guid] or {}
   local id = tostring(profession.id)
   if not mine[id] and count(mine) >= MAX_PROFESSIONS then return false end
   local build = scanBuild()
   local content = { who.guid, who.name, who.realm, id, profession.name, tostring(profession.rank), tostring(profession.maxRank), removed and "removed" or "learned", build or "" }
+  local other = ((positiveOnly and VirtuousAddonDB.professionScans or VirtuousAddonDB.professionPeerScans)[who.guid] or {})[id]
+  local native = positiveOnly and other
+  local newerOther = (tonumber(other and other.scannedAt) or 0) > (tonumber(mine[id] and mine[id].scannedAt) or 0)
+  if positiveOnly then content[#content + 1] = "positive:" .. tostring(native and (native.scanId or native.scannedAt) or "") end
   for _, recipe in ipairs(recipes) do
     content[#content + 1] = table.concat({ tostring(recipe.id), recipe.name, tostring(recipe.itemId or ""), recipe.itemName or "" }, "\031")
   end
   local knowledgeHash = fingerprint(table.concat(content, "\030"))
   -- An unchanged spell query need not downgrade a previously complete native
   -- scan or churn its upload identity. Changes remain explicitly partial.
-  if coverage and sameNativeKnowledge(mine[id], who, profession, recipes, removed) then return true end
+  if coverage and not newerOther and sameNativeKnowledge(mine[id], who, profession, recipes, removed) then return true end
   content[#content + 1] = coverage and ("catalogue:" .. coverage.version) or "complete"
   if coverage then for _, recipeId in ipairs(coverage.checkedRecipeIds) do content[#content + 1] = tostring(recipeId) end end
   local hash = fingerprint(table.concat(content, "\030"))
-  if mine[id] and mine[id].fingerprint == hash then return true end
+  if mine[id] and mine[id].fingerprint == hash and not newerOther then return true end
   -- Several recipe/unlearn events can share one wall-clock second. Preserve
   -- their order, including relearning an identical earlier recipe set.
-  local scannedAt = math.max(time(), (tonumber(mine[id] and mine[id].scannedAt) or 0) + 1)
+  local scannedAt = math.max(time(), (tonumber(mine[id] and mine[id].scannedAt) or 0) + 1, (tonumber(other and other.scannedAt) or 0) + 1)
   mine[id] = { scanId = "prof:" .. who.guid .. ":" .. id .. ":" .. hash .. ":" .. tostring(scannedAt), scannedAt = scannedAt, complete = coverage == nil, removed = removed or nil, build = build,
-    catalogueVersion = coverage and coverage.version or nil, checkedRecipeIds = coverage and coverage.checkedRecipeIds or nil,
+    catalogueVersion = coverage and coverage.version or nil, checkedRecipeIds = coverage and coverage.checkedRecipeIds or nil, positiveOnly = positiveOnly or nil,
     checkedRecipes = coverage and coverage.checkedRecipes or nil,
     character = who, profession = profession, recipes = recipes, fingerprint = hash, knowledgeFingerprint = knowledgeHash }
   scans[who.guid] = mine
@@ -115,12 +122,29 @@ function Virtuous:GetCharacterProfessions()
   self:InitializeProfessions()
   local who, result = character(), {}
   local mine = who.guid and VirtuousAddonDB.professionScans[who.guid] or {}
+  local peerMine = who.guid and VirtuousAddonDB.professionPeerScans[who.guid] or {}
   local profile = who.guid and VirtuousAddonDB.professionProfiles[who.guid]
   local professions = self:CaptureProfessionList() or (profile and profile.professions) or {}
   for _, profession in ipairs(professions) do
     local row = { id = profession.id, name = profession.name, rank = profession.rank, maxRank = profession.maxRank, knownRecipeCount = 0 }
-    local scan = mine[tostring(profession.id)]
-    if scan and not scan.removed then row.knownRecipeCount = #(scan.recipes or {}); row.lastScannedAt = scan.scannedAt end
+    local scan, peer = mine[tostring(profession.id)], peerMine[tostring(profession.id)]
+    local known, checked = {}, {}
+    local nativeAt = tonumber(scan and scan.scannedAt) or 0
+    if scan then
+      if not scan.removed then for _, recipe in ipairs(scan.recipes or {}) do if recipe.id then known[recipe.id] = true end end end
+      if scan.complete == false then for _, id in ipairs(scan.checkedRecipeIds or {}) do checked[id] = true end end
+      row.lastScannedAt = scan.scannedAt
+    end
+    if peer and peer.positiveOnly == true and peer.character and peer.character.guid == who.guid and peer.profession and peer.profession.id == profession.id then
+      local peerAt = tonumber(peer.scannedAt) or 0
+      for _, recipe in ipairs(peer.recipes or {}) do
+        -- A complete native result covers every recipe. A partial result
+        -- covers its checked IDs; unchecked older positives remain useful.
+        if recipe.id and (peerAt > nativeAt or not scan or (scan.complete ~= true and not checked[recipe.id])) then known[recipe.id] = true end
+      end
+      if peerAt > nativeAt then row.lastScannedAt = peer.scannedAt end
+    end
+    row.knownRecipeCount = count(known)
     result[#result + 1] = row
   end
   table.sort(result, function(a, b) return a.name:lower() < b.name:lower() end)
@@ -213,107 +237,141 @@ function Virtuous:ScanProfessions()
   return saved, status
 end
 
--- Modern Forever exposes learned recipe spells independently of the open
--- trade-skill data source. The downloaded build-matched catalogue supplies
--- candidates, not learned knowledge: only an actual true spell query does.
+-- Candidate lists supply spell IDs, never another character's knowledge.
+-- A complete local catalogue can cover false queries after readiness is
+-- established. Shared candidates can establish only actual true queries.
 function Virtuous:PullKnownProfessionRecipes()
   if not VirtuousAddonDB then return false, status end
   self:InitializeProfessions()
   if self.IsGuildMember and not self:IsGuildMember() then return setStatus("not_member", "Only Virtuous guild characters can record professions.") end
-  -- Peer recipe unions are useful for browsing but cannot certify catalogue
-  -- coverage for negative spell queries. Only our scoped desktop catalogue can.
-  if self.HasDesktopData and (not self:HasDesktopData() or (self.GuildScopeMatches and not self:GuildScopeMatches(VirtuousAddonDB.professionDirectoryGuildScope, VirtuousAddonDB.professionDirectoryGuildIdentity))) then
-    return setStatus("catalogue_pending", "Connect Companion to download the current recipe catalogue.")
-  end
-  if self.HasProfessionDirectory and not self:HasProfessionDirectory() then return setStatus("catalogue_pending", "Connect Companion to download the current recipe catalogue.") end
   local api, bank = C_SpellBook, Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Player
   if (not loginReady and not (IsLoggedIn and IsLoggedIn())) or (IsLoggedIn and not IsLoggedIn()) then return setStatus("spells_not_ready", "Waiting for your character's learned spells to load.") end
-  if not api or type(api.IsSpellKnown) ~= "function" or type(api.GetSpellBookItemInfo) ~= "function" or bank == nil then
+  if not api or type(api.IsSpellKnown) ~= "function" or bank == nil then
     return setStatus("spell_api_unavailable", "This client cannot read learned recipe spells automatically.")
   end
   local metadata, directory = VirtuousAddonDB.professionCatalogue, VirtuousAddonDB.professionDirectory
-  if type(metadata) ~= "table" or type(metadata.version) ~= "string" or #metadata.version > 100 or not metadata.version:match("^[%w%.%_:%-]+$")
-    or metadata.coverage ~= "client-records" or type(metadata.recipeCount) ~= "number" or metadata.recipeCount < 1 or metadata.recipeCount > 20000 or metadata.recipeCount % 1 ~= 0
-    or type(directory) ~= "table" then return setStatus("catalogue_pending", "Connect Companion to download the current recipe catalogue.") end
   local version, build
   if GetBuildInfo then version, build = GetBuildInfo() end
-  if not version or not build or metadata.build ~= tostring(version) .. "." .. tostring(build) then
-    return setStatus("catalogue_build", "The recipe catalogue does not match this client build; existing recipes are kept.")
+  local currentBuild = version and build and tostring(version) .. "." .. tostring(build)
+  local scoped = (not self.HasDesktopData or self:HasDesktopData()) and (not self.GuildScopeMatches or self:GuildScopeMatches(VirtuousAddonDB.professionDirectoryGuildScope, VirtuousAddonDB.professionDirectoryGuildIdentity))
+  local completeCatalogue = scoped and type(metadata) == "table" and type(metadata.version) == "string" and #metadata.version <= 100 and metadata.version:match("^[%w%.%_:%-]+$")
+    and metadata.coverage == "client-records" and type(metadata.recipeCount) == "number" and metadata.recipeCount >= 1 and metadata.recipeCount <= 20000 and metadata.recipeCount % 1 == 0
+    and currentBuild ~= nil and metadata.build == currentBuild and type(directory) == "table"
+  local shared = self.VisibleProfessionDirectory and self:VisibleProfessionDirectory() or nil
+  if self.HasProfessionDirectory and not self:HasProfessionDirectory() then shared, completeCatalogue = nil, false end
+  -- Cached recipe IDs remain useful after a client patch: only actual native
+  -- true results are recorded. Old build metadata never licenses deletion.
+  local cachedCandidates = scoped and type(directory) == "table" and (not self.HasProfessionDirectory or self:HasProfessionDirectory()) and directory or nil
+  if not completeCatalogue and type(shared) ~= "table" and not cachedCandidates then
+    return setStatus("catalogue_pending", "Waiting for guild recipe information.")
   end
   local professions, fresh = self:CaptureProfessionList()
   if not fresh or not professions or #professions == 0 then return setStatus("spells_not_ready", "Waiting for your learned professions to load.") end
   local ok, saved = pcall(function()
-    local owned, candidates, sentinels, distinct, total = {}, {}, {}, {}, 0
+    local owned, candidates, covered, sentinels, distinct, total = {}, {}, {}, {}, {}, 0
     for _, profession in ipairs(professions) do
       if type(profession.rank) ~= "number" or profession.rank <= 0 or profession.rank > profession.maxRank then
         return setStatus("spells_not_ready", "Waiting for your learned professions to load.")
       end
-      owned[profession.id], candidates[profession.id] = profession, {}
+      owned[profession.id], candidates[profession.id], covered[profession.id] = profession, {}, {}
     end
-    -- This is only a readiness sentinel. numSpells/spellOffset identify the
-    -- profession opener, and are never treated as a list of learned recipes.
+    -- Gathering professions may have no spellbook opener. An unavailable
+    -- opener must not block other professions, or a confirmed true recipe.
     for _, index in pairs({ GetProfessions() }) do
       local _, _, _, _, numSpells, spellOffset, professionId = GetProfessionInfo(index)
-      if owned[professionId] and type(numSpells) == "number" and numSpells > 0 and type(spellOffset) == "number" then
-        local item = api.GetSpellBookItemInfo(spellOffset + 1, bank)
-        if item and type(item.spellID) == "number" and api.IsSpellKnown(item.spellID, bank) == true then sentinels[professionId] = true end
+      if owned[professionId] and type(api.GetSpellBookItemInfo) == "function" and type(numSpells) == "number" and numSpells > 0 and type(spellOffset) == "number" then
+        local itemReady, item = pcall(api.GetSpellBookItemInfo, spellOffset + 1, bank)
+        if itemReady and item and type(item.spellID) == "number" then
+          local knownReady, known = pcall(api.IsSpellKnown, item.spellID, bank)
+          if knownReady and known == true then sentinels[professionId] = true end
+        end
       end
     end
-    for id in pairs(owned) do if not sentinels[id] then return setStatus("spells_not_ready", "Waiting for your profession spells to load.") end end
     local function minimal(recipe)
       return { id = recipe.id, name = recipe.name, itemId = recipe.itemId, itemName = recipe.itemName }
     end
-    for _, recipe in ipairs(directory) do
-      if type(recipe.id) ~= "number" or recipe.id <= 0 or recipe.id % 1 ~= 0 or not recipe.profession or type(recipe.profession.id) ~= "number" or text(recipe.name) == "" then
-        return setStatus("catalogue_pending", "The recipe catalogue is incomplete; existing recipes are kept.")
+    local function addCandidates(rows, authoritative)
+      for _, recipe in ipairs(rows or {}) do
+        if type(recipe.id) ~= "number" or recipe.id <= 0 or recipe.id % 1 ~= 0 or not recipe.profession or type(recipe.profession.id) ~= "number" or text(recipe.name) == "" then
+          if authoritative then return false end
+        else
+          local identity = tostring(recipe.profession.id) .. ":" .. tostring(recipe.id)
+          if authoritative and not distinct[identity] then distinct[identity], total = true, total + 1 end
+          if candidates[recipe.profession.id] then
+            candidates[recipe.profession.id][recipe.id] = minimal(recipe)
+            if authoritative then covered[recipe.profession.id][recipe.id] = true end
+          end
+        end
       end
-      local identity = tostring(recipe.profession.id) .. ":" .. tostring(recipe.id)
-      if not distinct[identity] then distinct[identity], total = true, total + 1 end
-      if candidates[recipe.profession.id] then candidates[recipe.profession.id][recipe.id] = minimal(recipe) end
+      return true
     end
-    if total < metadata.recipeCount then return setStatus("catalogue_pending", "The recipe catalogue is incomplete; existing recipes are kept.") end
-    local who, staged, totalKnown = character(), {}, 0
+    if completeCatalogue and (not addCandidates(directory, true) or total < metadata.recipeCount) then completeCatalogue = false end
+    if not completeCatalogue then addCandidates(cachedCandidates, false) end
+    addCandidates(shared, false)
+    local who, staged, totalKnown, waiting = character(), {}, 0, false
     local mine = VirtuousAddonDB.professionScans[who.guid] or {}
+    local peerMine = VirtuousAddonDB.professionPeerScans[who.guid] or {}
     for _, profession in ipairs(professions) do
       local rows, previous = candidates[profession.id], mine[tostring(profession.id)]
-      if next(rows) then
-        -- Recheck previously observed recipes too, even if a newer catalogue
-        -- does not cover them. Keep their labels for a later relearn query.
-        if previous and previous.character and previous.character.guid == who.guid then
-          for _, recipes in ipairs({ previous.checkedRecipes or {}, previous.recipes or {} }) do
+      -- Keep saved candidate labels queryable, even if a peer no longer has
+      -- that row. Their old observations never become current by omission.
+      for _, scan in pairs({ previous, peerMine[tostring(profession.id)] }) do
+        if scan.character and scan.character.guid == who.guid then
+          for _, recipes in ipairs({ scan.checkedRecipes or {}, scan.recipes or {} }) do
             for _, recipe in ipairs(recipes) do
-              if type(recipe.id) == "number" and recipe.id > 0 and text(recipe.name) ~= "" and not rows[recipe.id] then rows[recipe.id] = minimal(recipe) end
+              if type(recipe.id) == "number" and recipe.id > 0 and text(recipe.name) ~= "" then
+                if not rows[recipe.id] then rows[recipe.id] = minimal(recipe) end
+                if completeCatalogue then covered[profession.id][recipe.id] = true end
+              end
             end
           end
         end
-        local checked, recipes, checkedRecipes = {}, {}, {}
-        for id in pairs(rows) do checked[#checked + 1] = id end
-        table.sort(checked)
-        if #checked > 4000 then return setStatus("too_large", "This profession exceeds the automatic scan limit; existing recipes are kept.") end
-        for _, id in ipairs(checked) do
-          local learned = api.IsSpellKnown(id, bank)
-          if type(learned) ~= "boolean" then return setStatus("spells_not_ready", "Recipe spell information is still loading; existing recipes are kept.") end
-          checkedRecipes[#checkedRecipes + 1] = rows[id]
-          if learned then recipes[#recipes + 1] = rows[id] end
+      end
+      if next(rows) then
+        local ids, checked, recipes, checkedRecipes, queried = {}, {}, {}, {}, true
+        for id in pairs(rows) do ids[#ids + 1] = id end
+        table.sort(ids)
+        if #ids > 4000 then return setStatus("too_large", "This profession exceeds the automatic scan limit; existing recipes are kept.") end
+        local knowledge = {}
+        for _, id in ipairs(ids) do
+          local queryReady, learned = pcall(api.IsSpellKnown, id, bank)
+          if not queryReady or type(learned) ~= "boolean" then queried, waiting = false, true
+          elseif learned then knowledge[id], recipes[#recipes + 1] = true, rows[id] end
         end
         if #recipes > MAX_RECIPES then return setStatus("too_large", "This profession exceeds the automatic scan limit; existing recipes are kept.") end
-        staged[#staged + 1] = { profession = profession, recipes = recipes, coverage = { version = metadata.version, checkedRecipeIds = checked, checkedRecipes = checkedRecipes } }
+        local authoritative = completeCatalogue and sentinels[profession.id] and queried
+        for _, id in ipairs(ids) do
+          if knowledge[id] or (authoritative and covered[profession.id][id]) then checked[#checked + 1], checkedRecipes[#checkedRecipes + 1] = id, rows[id] end
+        end
+        if authoritative or #recipes > 0 then
+          staged[#staged + 1] = { profession = profession, recipes = recipes, coverage = { version = authoritative and metadata.version or ("peer-positive:" .. (currentBuild or "unknown")), positiveOnly = not authoritative,
+            checkedRecipeIds = checked, checkedRecipes = checkedRecipes } }
+        elseif not sentinels[profession.id] then waiting = true end
         totalKnown = totalKnown + #recipes
       end
     end
-    if #staged == 0 then return setStatus("catalogue_pending", "No catalogue recipes match your professions; existing recipes are kept.") end
+    if #staged == 0 then return setStatus(waiting and "spells_not_ready" or "catalogue_pending", "Waiting for learned guild recipe information; existing recipes are kept.") end
     for _, entry in ipairs(staged) do if not storeSnapshot(entry.profession, entry.recipes, false, entry.coverage) then return false end end
-    setStatus("spell_success", string.format("Pulled %d learned recipes across %d professions. Reload to synchronise.", totalKnown, #staged), { recipeCount = totalKnown, professionCount = #staged, catalogueVersion = metadata.version })
+    setStatus("spell_success", string.format("Pulled %d learned recipes across %d professions.", totalKnown, #staged), { recipeCount = totalKnown, professionCount = #staged, catalogueVersion = completeCatalogue and metadata.version or nil })
     return true
   end)
   if not ok then return setStatus("spells_not_ready", "Recipe spell information is not ready; existing recipes are kept.") end
   return saved, status
 end
 
+function Virtuous:RefreshProfessionRecipes()
+  if windowOpen() then
+    local saved, reason = self:ScanProfessions()
+    if saved then return saved, reason end
+  end
+  return self:PullKnownProfessionRecipes()
+end
+
 function Virtuous:ProfessionUnlearned(skillLine)
   if not VirtuousAddonDB or (self.IsGuildMember and not self:IsGuildMember()) then return end
   local who = character()
   local previous = who.guid and VirtuousAddonDB.professionScans[who.guid] and VirtuousAddonDB.professionScans[who.guid][tostring(skillLine)]
+  if not previous then previous = who.guid and VirtuousAddonDB.professionPeerScans[who.guid] and VirtuousAddonDB.professionPeerScans[who.guid][tostring(skillLine)] end
   if previous then storeSnapshot({ id = previous.profession.id, name = previous.profession.name, rank = 0, maxRank = 0 }, {}, true) end
   self:CaptureProfessionList(true)
   setStatus("unlearned", "Unlearned profession recorded. Reload to synchronise.", { professionId = skillLine })
@@ -321,7 +379,7 @@ end
 
 function Virtuous:InitializeProfessions()
   if not VirtuousAddonDB then return end
-  for _, name in ipairs({ "professionScans", "professionProfiles", "professionDirectory" }) do if type(VirtuousAddonDB[name]) ~= "table" then VirtuousAddonDB[name] = {} end end
+  for _, name in ipairs({ "professionScans", "professionPeerScans", "professionProfiles", "professionDirectory" }) do if type(VirtuousAddonDB[name]) ~= "table" then VirtuousAddonDB[name] = {} end end
   if not initialized then
     initialized = true
     if EventRegistry and EventRegistry.RegisterCallback then EventRegistry:RegisterCallback("Professions.SkillAbandoned", function(_, skillLine) self:ProfessionUnlearned(skillLine) end, self) end
@@ -354,7 +412,8 @@ local function normalizedName(value) return text(value):gsub("%s+", " "):lower()
 local function localRecipes(self)
   local who = character()
   local mine = VirtuousAddonDB and VirtuousAddonDB.professionScans and VirtuousAddonDB.professionScans[who.guid]
-  if type(mine) ~= "table" then return { signature = who.guid or "", scans = {} } end
+  local peerMine = VirtuousAddonDB and VirtuousAddonDB.professionPeerScans and VirtuousAddonDB.professionPeerScans[who.guid]
+  if type(mine) ~= "table" and type(peerMine) ~= "table" then return { signature = who.guid or "", scans = {} } end
   self:InitializeProfessions()
   local known = {}
   for _, profession in ipairs(self:CaptureProfessionList() or {}) do known[tostring(profession.id)] = profession end
@@ -379,17 +438,28 @@ local function localRecipes(self)
   if text(discordName) == "" then discordName = nil end
   local signature = { who.guid or "", who.realm, name or "", discordName or "", tostring(registered and registered.id or "") }
   local scans = {}
-  for id, scan in pairs(mine) do
+  local function addScans(source, positive)
+  for id, scan in pairs(source or {}) do
     local partial = scan.complete == false and type(scan.catalogueVersion) == "string" and type(scan.checkedRecipeIds) == "table"
     if (scan.complete == true or partial) and scan.character and scan.character.guid == who.guid and scan.profession and tostring(scan.profession.id) == tostring(id)
       and type(scan.recipes) == "table" and #scan.recipes <= MAX_RECIPES and (scan.removed or known[tostring(id)]) then
       local profession = known[tostring(id)] or scan.profession
       local checked = {}
       if partial then for _, recipeId in ipairs(scan.checkedRecipeIds) do checked[tostring(recipeId)] = true end end
-      scans[#scans + 1] = { scan = scan, profession = profession, checked = checked }
-      signature[#signature + 1] = table.concat({ tostring(id), tostring(scan.scanId or scan.fingerprint or scan.scannedAt or ""), tostring(scan.removed or false), tostring(profession.rank), tostring(profession.maxRank) }, ":")
+      scans[#scans + 1] = { scan = scan, profession = profession, checked = checked, positive = positive }
+      signature[#signature + 1] = table.concat({ positive and "positive" or "native", tostring(id), tostring(scan.scanId or scan.fingerprint or scan.scannedAt or ""), tostring(scan.removed or false), tostring(profession.rank), tostring(profession.maxRank) }, ":")
     end
   end
+  end
+  addScans(mine, false)
+  addScans(peerMine, true)
+  table.sort(scans, function(a, b)
+    local left, right = tonumber(a.scan.scannedAt) or 0, tonumber(b.scan.scannedAt) or 0
+    if left ~= right then return left < right end
+    -- Complete native scans and explicit negatives win equal-time conflicts.
+    if a.positive ~= b.positive then return a.positive end
+    return a.profession.id < b.profession.id
+  end)
   table.sort(signature)
   return {
     signature = table.concat(signature, "\031"), scans = scans, character = who, name = name,
@@ -557,6 +627,16 @@ scheduleScan = function(expected, attempt, forcePull)
     end
   end
   if C_Timer and C_Timer.After then C_Timer.After(attempt == 1 and 0.25 or 0.5, scan) else scan() end
+end
+function Virtuous:ScheduleProfessionRecipePull()
+  if recipePullPending then return end
+  recipePullPending = true
+  local function pull()
+    recipePullPending = false
+    generation = generation + 1
+    scheduleScan(generation, 1, true)
+  end
+  if C_Timer and C_Timer.After then C_Timer.After(0.5, pull) else pull() end
 end
 events:SetScript("OnEvent", function(_, event)
   Virtuous:InitializeProfessions()

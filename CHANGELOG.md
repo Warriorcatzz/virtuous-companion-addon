@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.13.1 - 2026-12-07
+
+- Let addon-only members detect their own learned recipes from recipe information shared by guild members, including cached desktop data.
+- Preserve existing recipes when an older or incomplete catalogue cannot establish which recipes are missing.
+- Keep one profession without a ready spellbook opener from blocking other professions.
+- Refresh recipe detection as shared recipe information arrives and prefer a ready native profession window for manual refresh.
+- Transfer initial recipe metadata in bounded batches and handle compatible late guild/realm metadata during sharing.
+- Show current profession detection status instead of the desktop's unrelated last-sync date on the Professions page.
+
 ## 0.13.0 - 2026-12-07
 
 - Queue raid signup changes and member ticket actions without the player's own desktop app.

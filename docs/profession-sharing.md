@@ -28,9 +28,20 @@ guild aliases joining Forever's first-name and full roleplay-name forms.
   A positive-only download cannot authorize deleting unknown recipes.
 
 Recipe metadata is stored separately by profession/recipe ID. Missing recipe
-records merge across clients, independently of who can craft them. Data is bound
-to the guild and exact running client build. Peer catalogue fragments never
-claim complete catalogue coverage for automatic spell scanning.
+records merge across clients, independently of who can craft them. Native
+observations are bound to the guild and running client build. Cached desktop
+catalogues and peer fragments supply candidate recipe IDs even without the
+receiver's own desktop app. The receiver queries its native spell knowledge and
+records only confirmed positives when that candidate list is incomplete or
+targets an older build. Such a list never authorizes negative observations.
+These observations stay in `professionPeerScans`, separate from authenticated
+desktop uploads. A matching complete local catalogue and a ready profession
+sentinel are required to automatically record covered negatives.
+
+A gathering profession with no spellbook opener does not block other
+professions. New shared recipe candidates schedule a coalesced native check.
+Manual Refresh uses a ready native profession window first. Complete native
+scans and explicit unlearning retain their dated replacement/removal authority.
 
 Guild transport verifies the current sender's membership. Fingerprints detect
 changes/corruption; they are not signatures proving the historical author of a
