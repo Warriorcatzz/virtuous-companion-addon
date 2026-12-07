@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.0 - 2026-12-07
+
+- Share profession recipes and guild crafter knowledge directly between current Virtuous guild members, including clients without the desktop app.
+- Keep dated datasets per character and profession, preserving original scan dates when relaying.
+- Merge complementary coverage; newer complete scans and unlearn records remove obsolete knowledge without losing unrelated characters or professions.
+- Compare cached fingerprints and request only missing or different records. Transfer small chunks privately to the requesting guild member under the shared four-message-per-second limit.
+- Pause profession sharing in combat, retry missing chunks, and validate complete transfers before applying them.
+- Keep peer caches separate from private tickets, account data, uploadable character scans and desktop permissions.
+
 ## 0.11.2 - 2026-12-03
 
 - Pull learned recipes automatically from native player spell knowledge using the complete, matching-build recipe catalogue.

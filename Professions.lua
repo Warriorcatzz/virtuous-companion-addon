@@ -43,9 +43,14 @@ local function fingerprint(value)
   for index = 1, #value do a = (a + value:byte(index)) % 65521; b = (b + a) % 65521 end
   return string.format("%08x%08x", b * 65536 + a, #value)
 end
+local function scanBuild()
+  if not GetBuildInfo then return nil end
+  local version, build = GetBuildInfo()
+  return version and build and tostring(version) .. "." .. tostring(build) or nil
+end
 local function sameNativeKnowledge(previous, who, profession, recipes, removed)
   if not previous or previous.complete ~= true or previous.removed ~= (removed or nil) or not previous.character or not previous.profession or type(previous.recipes) ~= "table" then return false end
-  if previous.character.guid ~= who.guid or previous.character.name ~= who.name or previous.character.realm ~= who.realm
+  if previous.build ~= scanBuild() or previous.character.guid ~= who.guid or previous.character.name ~= who.name or previous.character.realm ~= who.realm
     or previous.profession.id ~= profession.id or previous.profession.rank ~= profession.rank or previous.profession.maxRank ~= profession.maxRank or #previous.recipes ~= #recipes then return false end
   local known = {}
   for _, recipe in ipairs(previous.recipes) do known[recipe.id] = true end
@@ -60,7 +65,8 @@ local function storeSnapshot(profession, recipes, removed, coverage)
   local mine = scans[who.guid] or {}
   local id = tostring(profession.id)
   if not mine[id] and count(mine) >= MAX_PROFESSIONS then return false end
-  local content = { who.guid, who.name, who.realm, id, profession.name, tostring(profession.rank), tostring(profession.maxRank), removed and "removed" or "learned" }
+  local build = scanBuild()
+  local content = { who.guid, who.name, who.realm, id, profession.name, tostring(profession.rank), tostring(profession.maxRank), removed and "removed" or "learned", build or "" }
   for _, recipe in ipairs(recipes) do
     content[#content + 1] = table.concat({ tostring(recipe.id), recipe.name, tostring(recipe.itemId or ""), recipe.itemName or "" }, "\031")
   end
@@ -75,11 +81,12 @@ local function storeSnapshot(profession, recipes, removed, coverage)
   -- Several recipe/unlearn events can share one wall-clock second. Preserve
   -- their order, including relearning an identical earlier recipe set.
   local scannedAt = math.max(time(), (tonumber(mine[id] and mine[id].scannedAt) or 0) + 1)
-  mine[id] = { scanId = "prof:" .. who.guid .. ":" .. id .. ":" .. hash .. ":" .. tostring(scannedAt), scannedAt = scannedAt, complete = coverage == nil, removed = removed or nil,
+  mine[id] = { scanId = "prof:" .. who.guid .. ":" .. id .. ":" .. hash .. ":" .. tostring(scannedAt), scannedAt = scannedAt, complete = coverage == nil, removed = removed or nil, build = build,
     catalogueVersion = coverage and coverage.version or nil, checkedRecipeIds = coverage and coverage.checkedRecipeIds or nil,
     checkedRecipes = coverage and coverage.checkedRecipes or nil,
     character = who, profession = profession, recipes = recipes, fingerprint = hash, knowledgeFingerprint = knowledgeHash }
   scans[who.guid] = mine
+  if Virtuous.ProfessionSharingChanged then Virtuous:ProfessionSharingChanged() end
   return true
 end
 
@@ -213,6 +220,11 @@ function Virtuous:PullKnownProfessionRecipes()
   if not VirtuousAddonDB then return false, status end
   self:InitializeProfessions()
   if self.IsGuildMember and not self:IsGuildMember() then return setStatus("not_member", "Only Virtuous guild characters can record professions.") end
+  -- Peer recipe unions are useful for browsing but cannot certify catalogue
+  -- coverage for negative spell queries. Only our scoped desktop catalogue can.
+  if self.HasDesktopData and (not self:HasDesktopData() or (self.GuildScopeMatches and not self:GuildScopeMatches(VirtuousAddonDB.professionDirectoryGuildScope, VirtuousAddonDB.professionDirectoryGuildIdentity))) then
+    return setStatus("catalogue_pending", "Connect Companion to download the current recipe catalogue.")
+  end
   if self.HasProfessionDirectory and not self:HasProfessionDirectory() then return setStatus("catalogue_pending", "Connect Companion to download the current recipe catalogue.") end
   local api, bank = C_SpellBook, Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Player
   if (not loginReady and not (IsLoggedIn and IsLoggedIn())) or (IsLoggedIn and not IsLoggedIn()) then return setStatus("spells_not_ready", "Waiting for your character's learned spells to load.") end
@@ -389,7 +401,7 @@ local function catalogue(self)
   -- replaces the authoritative directory table instead of mutating its rows.
   if self.IsGuildMember and not self:IsGuildMember() then return emptyCatalogue end
   if self.HasProfessionDirectory and not self:HasProfessionDirectory() then return emptyCatalogue end
-  local directory = VirtuousAddonDB and VirtuousAddonDB.professionDirectory
+  local directory = self.VisibleProfessionDirectory and self:VisibleProfessionDirectory() or (VirtuousAddonDB and VirtuousAddonDB.professionDirectory)
   if type(directory) ~= "table" then return emptyCatalogue end
   local own = localRecipes(self)
   if cachedCatalogue and cachedCatalogue.source == directory and cachedCatalogue.localSignature == own.signature then return cachedCatalogue end

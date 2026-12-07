@@ -12,6 +12,7 @@ local offers, requested, transferQueue, announcements = {}, {}, {}, {}
 local activeScope, responseAt, requestAt, elapsed, sequence = nil, nil, nil, 0, 0
 local registered = false
 local lastBroadcast = -1000
+local lastAddonSend = -1000
 
 local function clock() return GetTime() end
 local function key(value) return tostring(value or ""):lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ") end
@@ -253,6 +254,23 @@ local function guildSender(sender)
   return roster[key(name or sender)] or nil
 end
 
+function Virtuous:GuildPeerIdentity(sender)
+  if not self:IsGuildMember() then return nil end
+  return guildSender(sender)
+end
+
+-- All public protocols share one budget, including discovery and retries.
+function Virtuous:TryGuildAddonSend(prefix, message, channel, target)
+  if not self:IsGuildMember() or #prefix + #message > 255 or clock() - lastAddonSend < 0.25 - 0.00001 then return false end
+  if channel ~= "GUILD" and (channel ~= "WHISPER" or not guildSender(target)) then return false end
+  local fn = C_ChatInfo and C_ChatInfo.SendAddonMessage or SendAddonMessage
+  if not fn then return false end
+  local ok, result = pcall(fn, prefix, message, channel, target)
+  -- Failed attempts also consume a slot: never spin on Blizzard throttling.
+  lastAddonSend = clock()
+  return ok and (result == nil or result == true or result == 0)
+end
+
 local function records()
   local data, result = snapshot(), {}
   local function add(id, value, part)
@@ -287,12 +305,9 @@ end
 
 local function send(message)
   if not Virtuous:IsGuildMember() or Virtuous:GuildScope() ~= activeScope then return false end
-  local fn = C_ChatInfo and C_ChatInfo.SendAddonMessage or SendAddonMessage
-  if not fn then return false end
-  local ok, result = pcall(fn, PREFIX, message, "GUILD")
   -- Modern clients return Enum.SendAddonMessageResult.Success (0); older
   -- clients return nil. Keep the same chunk queued if Blizzard throttles it.
-  return ok and (result == nil or result == true or result == 0)
+  return Virtuous:TryGuildAddonSend(PREFIX, message, "GUILD")
 end
 
 function Virtuous:ResetGuildSharing()

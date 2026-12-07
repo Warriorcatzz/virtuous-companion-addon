@@ -103,7 +103,8 @@ function Virtuous:GuildScopeMatches(scope, identity)
 end
 
 function Virtuous:HasProfessionDirectory()
-  return self:HasDesktopData() and self:GuildScopeMatches(VirtuousAddonDB.professionDirectoryGuildScope, VirtuousAddonDB.professionDirectoryGuildIdentity)
+  if self:HasDesktopData() and self:GuildScopeMatches(VirtuousAddonDB.professionDirectoryGuildScope, VirtuousAddonDB.professionDirectoryGuildIdentity) then return true end
+  return self.HasSharedProfessionDirectory and self:HasSharedProfessionDirectory() or false
 end
 
 function Virtuous:RebindDesktopGuildScope()
@@ -260,12 +261,13 @@ function Virtuous:PendingCount()
   return VirtuousAddonDB and #VirtuousAddonDB.outbox or 0
 end
 
-function Virtuous:UpdateGuildAccess()
+function Virtuous:UpdateGuildAccess(rosterChanged)
   if not VirtuousAddonDB then return end
   local scope = self:GuildScope()
-  if not scope then VirtuousAddonDB.guildShared = nil end
+  if not scope then VirtuousAddonDB.guildShared, VirtuousAddonDB.professionShared = nil, nil end
   if self.activeGuildScope ~= scope then
     if self.ResetGuildSharing then self:ResetGuildSharing() end
+    if self.ResetProfessionSharing then self:ResetProfessionSharing() end
     -- Peer data never crosses guilds or survives logging into a non-member.
     if VirtuousAddonDB.guildShared and VirtuousAddonDB.guildShared.scope ~= scope then VirtuousAddonDB.guildShared = nil end
     self.activeGuildScope = scope
@@ -278,6 +280,8 @@ function Virtuous:UpdateGuildAccess()
     if self.RebuildDiscordRoster then self:RebuildDiscordRoster() end
     if self.CreateWindow then self:CreateWindow() end
     if self.StartGuildSharing then self:StartGuildSharing() end
+    if rosterChanged and self.ProfessionSharingRosterChanged then self:ProfessionSharingRosterChanged() end
+    if self.StartProfessionSharing then self:StartProfessionSharing() end
   end
   if self.Refresh then self:Refresh() end
 end
@@ -295,6 +299,6 @@ events:SetScript("OnEvent", function(_, event, arg)
     VirtuousAddonDB.character = playerIdentity()
     Virtuous:UpdateGuildAccess()
   elseif event == "PLAYER_ENTERING_WORLD" or event == "GUILD_ROSTER_UPDATE" or event == "PLAYER_GUILD_UPDATE" then
-    Virtuous:UpdateGuildAccess()
+    Virtuous:UpdateGuildAccess(event == "GUILD_ROSTER_UPDATE")
   end
 end)

@@ -30,6 +30,7 @@ function Virtuous:ConsumeDesktopInbox()
     VirtuousAddonDB.professionDirectorySyncedAt = VirtuousDesktopInbox.generatedAt
     VirtuousAddonDB.professionDirectoryGuildScope = self:GuildScope()
     VirtuousAddonDB.professionDirectoryGuildIdentity = self.GuildIdentity and self:GuildIdentity() or nil
+    if self.ProfessionSharingChanged then self:ProfessionSharingChanged() end
   end
   -- Replace the whole directory, including an empty snapshot, to clear old links.
   VirtuousAddonDB.discordRoster = type(VirtuousDesktopInbox.discordRoster) == "table" and VirtuousDesktopInbox.discordRoster or {}
