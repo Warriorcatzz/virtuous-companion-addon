@@ -24,7 +24,7 @@ def verify_archive(archive_path):
         version = re.search(r"^## Version:\s*(\S+)\s*$", toc, re.MULTILINE)
         if not version or not re.fullmatch(r"\d+\.\d+\.\d+(?:-(?:alpha|beta)\.\d+)?", version[1]):
             raise ValueError("The packaged addon needs a concrete version")
-        expected_lua = {"Core.lua", "Bridge.lua", "GuildSharing.lua", "ProfessionSharingData.lua", "ProfessionSharing.lua", "DiscordRoster.lua", "GuildRanks.lua", "Professions.lua", "UI.lua"}
+        expected_lua = {"Core.lua", "Bridge.lua", "GuildSharing.lua", "ActionRelay.lua", "ProfessionSharingData.lua", "ProfessionSharing.lua", "DiscordRoster.lua", "GuildRanks.lua", "Professions.lua", "UI.lua"}
         toc_files = {line.strip() for line in toc.splitlines() if line.strip() and not line.lstrip().startswith("#")}
         if toc_files != expected_lua:
             raise ValueError("Unexpected runtime files in the TOC; review the packaging allowlist")

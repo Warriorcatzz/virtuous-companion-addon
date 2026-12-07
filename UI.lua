@@ -129,6 +129,11 @@ local function raidTime(value)
   return tostring(value or ""):sub(1, 16):gsub("T", " ")
 end
 
+local function memberActionsAvailable()
+  return not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
+    or (Virtuous.CanRelayEvent and Virtuous:CanRelayEvent("ticket.material.create"))
+end
+
 local function setTabState()
   if not window then return end
   local companionShown = window:IsShown()
@@ -138,7 +143,7 @@ local function setTabState()
   if window.memberNavigation then
     window.memberNavigation:SetShown(activePage ~= "officer")
     local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
-    for name, control in pairs(window.memberButtons) do control:SetEnabled(name ~= activePage and (name ~= "tickets" or desktop)) end
+    for name, control in pairs(window.memberButtons) do control:SetEnabled(name ~= activePage and (name ~= "tickets" or memberActionsAvailable())) end
   end
   -- Companion replaces the content without changing Blizzard's display mode.
   -- Its previous tab must stop looking selected while our page is active.
@@ -306,7 +311,7 @@ local function showPage(name)
   if name == "companion" then name = lastMemberPage end
   if not window.pages[name] then name = "raids" end
   if name == "officer" and not (desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true) then name = lastMemberPage end
-  if not desktop and name == "tickets" then name = "raids" end
+  if not memberActionsAvailable() and name == "tickets" then name = "raids" end
   activePage = name
   if name ~= "officer" then lastMemberPage = name end
   for pageName, page in pairs(window.pages) do page:SetShown(pageName == name) end
@@ -438,16 +443,28 @@ local function refreshRaids()
     if index > #page.rows then break end
     local row = page.rows[index]
     row.raid = raid
+    if row.withdraw then row.withdraw:Hide() end
     row.title:SetText(tostring(raid.title or "Raid"))
     row.team:SetText(tostring(raid.teamName or raid.team or "Assigned team"))
     row.meta:SetText(raidTime(raid.startsAt))
-    row.character:SetText(raid.guildShared and "Connect your desktop Companion to check your signup." or (raid.signupCharacterName and ("Your Main: " .. raid.signupCharacterName) or "No Main assigned for this team"))
+    row.character:SetText(raid.guildShared and "Uses your Main for this raid team" or (raid.signupCharacterName and ("Your Main: " .. raid.signupCharacterName) or "No Main assigned for this team"))
     row.character:SetTextColor(unpack(raid.signupCharacterName and COLORS.green or COLORS.muted))
     if raid.guildShared then
-      row.status:SetText("Your status unavailable")
+      local pending
+      for _, event in ipairs(VirtuousAddonDB.outbox or {}) do
+        if type(event) == "table" and event.type == "raid.signup" and event.payload and tostring(event.payload.eventId) == tostring(raid.id) then pending = event; break end
+      end
+      local result = VirtuousAddonDB.actionRelayStatus and VirtuousAddonDB.actionRelayStatus[tostring(raid.id)]
+      local sentSignup = result and result.status == "accepted" and result.action == "signup"
+      row.status:SetText(pending and (pending.payload.action == "withdraw" and "Withdrawal pending" or "Signup pending")
+        or (result and (result.status == "rejected" and "Change not accepted" or (sentSignup and "Signup sent" or "Withdrawal sent")) or (Virtuous.CanRelayEvent and "" or "Your status unavailable")))
       row.status:SetTextColor(unpack(COLORS.muted))
-      row.action:SetText("Sign up")
-      row.action:SetEnabled(false)
+      row.action:SetText(sentSignup and "Withdraw" or "Sign up")
+      row.action:SetEnabled(not pending and Virtuous.CanRelayEvent and Virtuous:CanRelayEvent("raid.signup"))
+      if row.withdraw then
+        row.withdraw:SetShown(not sentSignup and Virtuous.CanRelayEvent ~= nil)
+        row.withdraw:SetEnabled(not pending and Virtuous.CanRelayEvent and Virtuous:CanRelayEvent("raid.signup"))
+      end
     elseif raid.mySignup then
       local status = raid.mySignup.status or "available"
       row.status:SetText(status == "available" and "Signed up" or ("Signed up: " .. tostring(status)))
@@ -460,7 +477,9 @@ local function refreshRaids()
       row.action:SetText("Sign up")
       row.action:SetEnabled(raid.signupCharacterId ~= nil)
     end
-    if raid.signupClassName == "Druid" and raid.signupSpec == "Feral Combat" and not raid.mySignup then needsFeralRole = true end
+    -- A shared card has no personal Main metadata; the Main can be Feral even
+    -- while the member is playing an alt of another class.
+    if (raid.signupClassName == "Druid" and raid.signupSpec == "Feral Combat" or raid.guildShared and Virtuous.CanRelayEvent) and (raid.guildShared or not raid.mySignup) then needsFeralRole = true end
     row:Show()
   end
   page.feral:SetShown(needsFeralRole)
@@ -598,7 +617,7 @@ local function refreshTabVisibility()
   local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
   local authorized = desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true
   local nextPage = activePage
-  if not desktop and (activePage == "tickets" or activePage == "officer") then nextPage = "raids"
+  if (not memberActionsAvailable() and activePage == "tickets") or (not desktop and activePage == "officer") then nextPage = "raids"
   elseif not authorized and activePage == "officer" then nextPage = "tickets" end
   if nextPage ~= activePage then
     activePage = nextPage
@@ -1403,11 +1422,19 @@ function Virtuous:CreateWindow()
     row.status:SetPoint("TOPRIGHT", -12, -29)
     row.status:SetTextColor(unpack(COLORS.green))
     row.action = button(row, "Sign up", 82, function()
-      local action = row.raid and row.raid.mySignup and "withdraw" or "signup"
+      local action = row.raid and not row.raid.guildShared and row.raid.mySignup and "withdraw" or "signup"
+      local result = row.raid and row.raid.guildShared and VirtuousAddonDB.actionRelayStatus and VirtuousAddonDB.actionRelayStatus[tostring(row.raid.id)]
+      if result and result.status == "accepted" and result.action == "signup" then action = "withdraw" end
       local ok, reason = Virtuous:QueueRaidSignup(row.raid, action, feralRole)
       if not ok then Virtuous:Notify(reason) end
     end)
     row.action:SetPoint("BOTTOMRIGHT", -10, 8)
+    row.withdraw = button(row, "Withdraw", 82, function()
+      local ok, reason = Virtuous:QueueRaidSignup(row.raid, "withdraw")
+      if not ok then Virtuous:Notify(reason) end
+    end)
+    row.withdraw:SetPoint("RIGHT", row.action, "LEFT", -6, 0)
+    row.withdraw:Hide()
     raids.rows[index] = row
   end
 

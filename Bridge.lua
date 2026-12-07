@@ -18,7 +18,7 @@ function Virtuous:ConsumeDesktopInbox()
   local acknowledged = asSet(VirtuousDesktopInbox.acknowledgedEventIds)
   local remaining = {}
   for _, event in ipairs(VirtuousAddonDB.outbox) do
-    if not acknowledged[tostring(event.id)] then table.insert(remaining, event) end
+    if type(event) == "table" and not acknowledged[tostring(event.id)] then table.insert(remaining, event) end
   end
   VirtuousAddonDB.outbox = remaining
   if type(VirtuousDesktopInbox.tickets) == "table" then VirtuousAddonDB.tickets = VirtuousDesktopInbox.tickets end
@@ -40,6 +40,15 @@ function Virtuous:ConsumeDesktopInbox()
   VirtuousAddonDB.lastSyncAt = VirtuousDesktopInbox.generatedAt
   VirtuousAddonDB.desktopGuildScope = self:GuildScope()
   VirtuousAddonDB.desktopGuildIdentity = self.GuildIdentity and self:GuildIdentity() or nil
+  -- This lease authorizes offering a background bridge, never officer tools.
+  VirtuousAddonDB.relay = nil
+  local relay = VirtuousDesktopInbox.relay
+  if type(relay) == "table" and relay.protocol == 1 and relay.supported == true and type(relay.expiresAt) == "number"
+    and relay.expiresAt > time() and relay.expiresAt <= time() + 86400 + 300 then
+    VirtuousAddonDB.relay = { protocol = 1, supported = true, expiresAt = relay.expiresAt, scope = self:GuildScope(), guildIdentity = self:GuildIdentity() }
+  end
+  if type(VirtuousDesktopInbox.relayReceipts) == "table" then VirtuousAddonDB.relayReceipts = VirtuousDesktopInbox.relayReceipts end
+  if self.ActionRelayInboxChanged then self:ActionRelayInboxChanged() end
   if self.RecordDesktopGuildData then self:RecordDesktopGuildData() end
   VirtuousAddonDB.notices = type(VirtuousDesktopInbox.notices) == "table" and VirtuousDesktopInbox.notices or {}
   VirtuousDesktopInbox = nil
@@ -54,8 +63,8 @@ function Virtuous:SyncSummary()
   if not self:IsGuildMember() then return "Only available to Virtuous guild characters" end
   if not self:HasDesktopData() then
     local shared = self.GetGuildSharedData and self:GetGuildSharedData()
-    if shared then return "Guild data shared by " .. tostring(shared.receivedFrom or "a guild member") end
-    return "Waiting for a guild member to share data"
+    if shared then return "Guild information available" end
+    return "Waiting for guild information"
   end
   local last = VirtuousAddonDB.lastSyncAt or "Never"
   return string.format("Last helper sync: %s", tostring(last))

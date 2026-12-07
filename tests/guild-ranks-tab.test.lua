@@ -65,6 +65,7 @@ local raidPage = window.pages.raids
 raidPage.empty, raidPage.feral = region(), region()
 local raidRow = region()
 for _, name in ipairs({ "title", "team", "meta", "character", "status", "action" }) do raidRow[name] = region() end
+raidRow.withdraw = region()
 raidPage.rows = { raidRow }
 local raid = {
   id = "raid-1", title = "Thursday raid", teamName = "Blue",
@@ -98,6 +99,27 @@ refreshRaids()
 assert(not raidRow.action.enabled, "Guild-shared cards must remain read-only")
 assert(raidRow.status.text == "Your status unavailable", "Shared data must not claim the player's signup state")
 noPublicRoster()
+
+-- The background action protocol enables shared raid cards without importing
+-- another member's personal signup state or displaying transport machinery.
+Virtuous.CanRelayEvent = function(_, kind) return kind == "raid.signup" end
+VirtuousAddonDB.outbox = {}
+refreshRaids()
+assert(raidRow.action.enabled and raidRow.action.text == "Sign up")
+assert(raidRow.withdraw:IsShown() and raidRow.withdraw.enabled, "A member can withdraw a signup made elsewhere without a personal desktop snapshot")
+assert(raidPage.feral:IsShown(), "Shared signup keeps a Feral Main's role selectable when the logged-in alt is another class")
+assert(raidRow.status.text ~= "Signed up" and not raidRow.character.text:find("desktop", 1, true))
+VirtuousAddonDB.outbox = { { type = "raid.signup", payload = { eventId = "raid-1", action = "signup" } } }
+refreshRaids()
+assert(not raidRow.action.enabled and raidRow.status.text == "Signup pending", "Queued changes remain pending until the server responds")
+assert(not raidRow.withdraw.enabled)
+VirtuousAddonDB.outbox = {}
+VirtuousAddonDB.actionRelayStatus = { ["raid-1"] = { status = "accepted", action = "signup" } }
+refreshRaids()
+assert(raidRow.action.enabled and raidRow.action.text == "Withdraw" and raidRow.status.text == "Signup sent")
+assert(not raidRow.withdraw:IsShown())
+noPublicRoster()
+Virtuous.CanRelayEvent, VirtuousAddonDB.actionRelayStatus = nil, nil
 
 -- The online/member counts are additional return values, not tonumber's base.
 GetNumGuildMembers = function() return 0, 0, 0 end

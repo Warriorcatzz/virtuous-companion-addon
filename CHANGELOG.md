@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.13.0 - 2026-12-07
+
+- Queue raid signup changes and member ticket actions without the player's own desktop app.
+- Relay requests in the background through authenticated guild desktops, accepting requests only from the live Virtuous roster.
+- Keep original actions pending until a matching server receipt returns; retry dropped chunks and interrupted helpers without duplicating requests.
+- Recheck linked character ownership and current account/team access on the server. Retain durable signup ordering so delayed older changes cannot replace newer ones.
+- Keep helper queues and receipts separate from personal inboxes, officer tools and profession scans. Share the existing traffic limit and pause relay work in combat.
+
 ## 0.12.0 - 2026-12-07
 
 - Share profession recipes and guild crafter knowledge directly between current Virtuous guild members, including clients without the desktop app.

@@ -182,7 +182,7 @@ end
 
 function Virtuous:QueueEvent(eventType, payload)
   if not self:IsGuildMember() then return false, "Virtuous Companion is only available on characters in the Virtuous guild." end
-  if not self:HasDesktopData() then return false, "Connect your own desktop Companion to submit tickets or signup changes. Guild-shared information is read-only." end
+  if not self:HasDesktopData() and not (self.CanRelayEvent and self:CanRelayEvent(eventType)) then return false, "Connect your own desktop Companion to submit tickets or signup changes. Guild-shared information is read-only." end
   if #VirtuousAddonDB.outbox >= MAX_OUTBOX then return false, "The local queue is full. Use /reload so Virtuous Companion can upload it, then reload again after sync." end
   local event = {
     id = makeId(),
@@ -190,10 +190,13 @@ function Virtuous:QueueEvent(eventType, payload)
     createdAt = now(),
     character = playerIdentity(),
     payload = payload,
+    sequence = VirtuousAddonDB.sequence,
+    guildScope = self:GuildScope(),
+    guildIdentity = self:GuildIdentity(),
   }
   table.insert(VirtuousAddonDB.outbox, event)
   VirtuousAddonDB.lastQueuedAt = now()
-  self:Notify("Action queued. Use /reload to export it; Virtuous Companion uploads it automatically.")
+  self:Notify("Action queued.")
   if self.Refresh then self:Refresh() end
   return true, event.id
 end
@@ -204,9 +207,9 @@ function Virtuous:QueueMaterialTicket(materials, purpose, bis, notes)
   if purpose == "" then return false, "Tell the guild bank what the materials are for." end
   if #materials > 1000 or #purpose > 1000 or #bis > 1000 or #notes > 1000 then return false, "Each field must be 1,000 characters or fewer." end
   local character = self:CurrentCharacter()
-  if not character then return false, "Synchronise once and link this character on virtuous.dk first." end
+  if not character and not (self.CanRelayEvent and self:CanRelayEvent("ticket.material.create")) then return false, "Synchronise once and link this character on virtuous.dk first." end
   return self:QueueEvent("ticket.material.create", {
-    characterId = character.id,
+    characterId = character and character.id or nil,
     materials = materials,
     purpose = purpose,
     bis = bis,
@@ -233,21 +236,21 @@ end
 
 function Virtuous:QueueRaidSignup(raid, action, raidRole)
   if type(raid) ~= "table" or not raid.id then return false, "That raid is not available." end
-  if raid.guildShared then return false, "This is a guild-shared raid overview. Connect your own desktop Companion to sign up." end
+  if raid.guildShared and not (self.CanRelayEvent and self:CanRelayEvent("raid.signup")) then return false, "This is a guild-shared raid overview. Connect your own desktop Companion to sign up." end
   for _, event in ipairs(VirtuousAddonDB.outbox or {}) do
-    if event.type == "raid.signup" and event.payload and tostring(event.payload.eventId) == tostring(raid.id) then
+    if type(event) == "table" and event.type == "raid.signup" and event.payload and tostring(event.payload.eventId) == tostring(raid.id) then
       return false, "A signup change for this raid is already waiting to synchronise."
     end
   end
   if action == "withdraw" then return self:QueueEvent("raid.signup", { eventId = raid.id, action = "withdraw" }) end
-  if not raid.signupCharacterId then return false, "No Main character is assigned to this raid team in the database." end
+  if not raid.signupCharacterId and not raid.guildShared then return false, "No Main character is assigned to this raid team in the database." end
   local feral = raid.signupClassName == "Druid" and raid.signupSpec == "Feral Combat"
   if feral and raidRole ~= "Tank" and raidRole ~= "Melee" then return false, "Choose Tank or Melee for your Feral character." end
   return self:QueueEvent("raid.signup", {
     eventId = raid.id,
     action = "signup",
     characterId = raid.signupCharacterId,
-    raidRole = feral and raidRole or "",
+    raidRole = (feral or raid.guildShared) and (raidRole or "") or "",
   })
 end
 
@@ -264,10 +267,25 @@ end
 function Virtuous:UpdateGuildAccess(rosterChanged)
   if not VirtuousAddonDB then return end
   local scope = self:GuildScope()
-  if not scope then VirtuousAddonDB.guildShared, VirtuousAddonDB.professionShared = nil, nil end
+  if not scope then
+    VirtuousAddonDB.guildShared, VirtuousAddonDB.professionShared = nil, nil
+    VirtuousAddonDB.relay, VirtuousAddonDB.relayOutbox, VirtuousAddonDB.relayReceipts = nil, nil, nil
+    VirtuousAddonDB.actionRelayAssignments = nil
+    VirtuousAddonDB.actionRelayCompleted = nil
+  end
   if self.activeGuildScope ~= scope then
     if self.ResetGuildSharing then self:ResetGuildSharing() end
     if self.ResetProfessionSharing then self:ResetProfessionSharing() end
+    if self.ResetActionRelay then self:ResetActionRelay() end
+    if VirtuousAddonDB.relay and VirtuousAddonDB.relay.scope ~= scope then
+      if scope and self:GuildScopeMatches(VirtuousAddonDB.relay.scope, VirtuousAddonDB.relay.guildIdentity) then
+        VirtuousAddonDB.relay.scope, VirtuousAddonDB.relay.guildIdentity = scope, self:GuildIdentity()
+      else
+        VirtuousAddonDB.relay, VirtuousAddonDB.relayOutbox, VirtuousAddonDB.relayReceipts = nil, nil, nil
+        VirtuousAddonDB.actionRelayAssignments = nil
+        VirtuousAddonDB.actionRelayCompleted = nil
+      end
+    end
     -- Peer data never crosses guilds or survives logging into a non-member.
     if VirtuousAddonDB.guildShared and VirtuousAddonDB.guildShared.scope ~= scope then VirtuousAddonDB.guildShared = nil end
     self.activeGuildScope = scope
@@ -282,6 +300,7 @@ function Virtuous:UpdateGuildAccess(rosterChanged)
     if self.StartGuildSharing then self:StartGuildSharing() end
     if rosterChanged and self.ProfessionSharingRosterChanged then self:ProfessionSharingRosterChanged() end
     if self.StartProfessionSharing then self:StartProfessionSharing() end
+    if self.StartActionRelay then self:StartActionRelay() end
   end
   if self.Refresh then self:Refresh() end
 end
