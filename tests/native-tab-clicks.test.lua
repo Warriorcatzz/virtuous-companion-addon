@@ -69,6 +69,7 @@ local guild = region("CommunitiesFrame")
 CommunitiesFrame = guild
 guild.GuildBenefitsFrame = region(nil, guild)
 guild.GuildBenefitsFrame:Hide()
+guild.VoiceChatHeadset = region(nil, guild)
 local tabModes = {
   { "ChatTab", "CHAT" }, { "RosterTab", "ROSTER" }, { "GuildBenefitsTab", "GUILD_BENEFITS" },
   { "GuildInfoTab", "GUILD_INFO" }, { "GuildPreferredPlaySettingsTab", "GUILD_PREFERRED_PLAY_SETTINGS" },
@@ -119,6 +120,7 @@ local function clickNative(key, mode)
   assert(tab.clicks == before + 1, key .. " did not receive its native click")
   assert(guild.displayMode == COMMUNITIES_FRAME_DISPLAY_MODES[mode], key .. " did not change the native page")
   assert(tab.checked and not panel:IsShown(), key .. " did not regain its native selection")
+  assert(guild.VoiceChatHeadset:IsShown(), "Returning to a native guild page restores its voice control")
   for _, companion in pairs(panel.tabs) do assert(not companion.checked) end
 end
 
@@ -128,6 +130,10 @@ for _ = 1, 2 do
   for _, entry in ipairs(tabModes) do
     panel.tabs.companion:RunScript("OnClick")
     assert(panel:IsShown() and panel.tabs.companion.checked)
+    assert(not guild.VoiceChatHeadset:IsShown(), "Companion header must hide the native voice control")
+    guild.VoiceChatHeadset:Show()
+    guild.VoiceChatHeadset:RunScript("OnShow")
+    assert(not guild.VoiceChatHeadset:IsShown(), "A late native voice update cannot cover Companion navigation")
     clickNative(entry[1], entry[2])
     -- Return to the same native mode: its normal handler skips the refresh.
     panel.tabs.companion:RunScript("OnClick")

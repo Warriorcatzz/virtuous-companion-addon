@@ -47,7 +47,10 @@ assert(addon:SearchProfessionDirectory("", { sort = "skill" })[1].requiredSkill 
 assert(#addon:SearchProfessionDirectory("", { sort = "availability" })[1].crafters == 2)
 assert(addon:SearchProfessionDirectory("", { sort = "profession" })[1].profession.name == "Cooking")
 local options = addon:GetProfessionFilterOptions()
-assert(options.professions[1].value == "all" and #options.professions == 4)
+assert(options.professions[1].value == "all" and #options.professions == 13, "Every profession is browsable independently of character ownership or cached recipes")
+local professionLabels = {}
+for _, option in ipairs(options.professions) do professionLabels[option.value] = option.label end
+assert(professionLabels["171"] == "Alchemy" and professionLabels["164"] == "Blacksmithing" and professionLabels["393"] == "Skinning")
 assert(options.categories[1].value == "all" and #options.categories == 5)
 assert(#options.armorTypes == 2 and #options.slots == 3 and #options.availability == 3 and #options.sort == 4)
 assert(addon:GetProfessionFilterOptions() == options and addon:SearchProfessionDirectory("azure")[1] == robe, "Repeated refreshes reuse normalized rows and filter options")

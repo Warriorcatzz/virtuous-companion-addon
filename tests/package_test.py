@@ -15,7 +15,7 @@ class PackageTest(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         filename = Path(temporary.name) / "addon.zip"
-        names = ["VirtuousCompanion.toc", "Core.lua", "Bridge.lua", "GuildSharing.lua", "ActionRelay.lua", "ProfessionSharingData.lua", "ProfessionSharing.lua", "DiscordRoster.lua", "GuildRanks.lua", "Professions.lua", "UI.lua"]
+        names = ["VirtuousCompanion.toc", "Core.lua", "Bridge.lua", "GuildSharing.lua", "ActionRelay.lua", "RecipeCatalogue.lua", "ProfessionSharingData.lua", "ProfessionSharing.lua", "DiscordRoster.lua", "GuildRanks.lua", "Professions.lua", "UI.lua", "FOREVERDB-NOTICE.txt", "FOREVERDB-LICENSE.txt", "FOREVERDB-COPYING.txt"]
         with zipfile.ZipFile(filename, "w") as archive:
             for name in names:
                 if name == omit:
@@ -53,6 +53,11 @@ class PackageTest(unittest.TestCase):
     def test_rejects_missing_runtime_file(self):
         with self.assertRaises(ValueError):
             verifier.verify_archive(self.package(omit="GuildRanks.lua"))
+
+    def test_requires_bundled_public_catalogue_and_its_notices(self):
+        for filename in ["RecipeCatalogue.lua", "FOREVERDB-NOTICE.txt", "FOREVERDB-LICENSE.txt", "FOREVERDB-COPYING.txt"]:
+            with self.subTest(filename=filename), self.assertRaises(ValueError):
+                verifier.verify_archive(self.package(omit=filename))
 
 
 if __name__ == "__main__":

@@ -11,10 +11,36 @@ local metadataFields = { "name", "itemName", "category", "armorType", "slot", "d
 local records, generation, localRevision, dirty, job = {}, 0, 0, true, nil
 local acceptedDuringBuild = {}
 local rememberedScope, rememberedBuild, rememberedStore, sourceDirectory, sourceScans, sourcePeerScans, sourceSync
-local recipeCount, characterCount, guildAliases = 0, 0, nil
+local recipeCount, characterCount, guildAliases, guildAliasSignature = 0, 0, nil, nil
 local cacheBytes, cacheFacts, byteCosts, factCosts, budgetReady, capacityReached = 0, 0, {}, {}, false, false
 local visible, visibleGeneration, visibleSource
+local visibleWanted, visibleVersion, projectionJob, projectionRequested = 0, -1, nil, false
+local startProjection, projectionTurn
 local empty = {}
+local bundled = Virtuous.GetBundledProfessionCatalogue and Virtuous:GetBundledProfessionCatalogue()
+local bundledRecipes = bundled and bundled.recipes or empty
+local bundledCandidates = bundled and bundled.candidates or empty
+local seededStore
+-- Allocate this public candidate index once when the addon loads. Incoming
+-- observations update only their own key; native queries never copy the seed.
+local candidateRecipes, candidateOverrides, candidateGeneration = {}, {}, 0
+for key, recipe in pairs(bundledCandidates) do candidateRecipes[key] = recipe end
+
+local function sameMetadata(left, right)
+  if not left or not right or not left.profession or not right.profession or left.profession.id ~= right.profession.id or left.id ~= right.id then return false end
+  for _, field in ipairs(metadataFields) do
+    local a = field == "professionName" and left.profession.name or left[field]
+    local b = field == "professionName" and right.profession.name or right[field]
+    if (a or "") ~= (b or "") then return false end
+  end
+  return true
+end
+local function updateCandidate(key, value)
+  local seed = bundledCandidates[key]
+  if seed and sameMetadata(value, seed) then value = seed end
+  if candidateRecipes[key] ~= value then candidateRecipes[key], candidateGeneration = value, candidateGeneration + 1 end
+  candidateOverrides[key] = value ~= seed and true or nil
+end
 
 local function yieldWork()
   if coroutine.running() then coroutine.yield() end
@@ -104,14 +130,20 @@ local function guildStore()
   if type(shared.characters) ~= "table" then shared.characters = {} end
   if rememberedScope ~= scope or rememberedBuild ~= build or rememberedStore ~= shared then
     rememberedScope, rememberedBuild, rememberedStore = scope, build, shared
-    recipeCount, characterCount = size(shared.recipes), size(shared.characters)
+    -- Count persisted records in the incremental budget pass, not in a native
+    -- spell-query getter or the first frame after login.
+    recipeCount, characterCount = 0, 0
     cacheBytes, cacheFacts, byteCosts, factCosts = 0, 0, {}, {}
     budgetReady = not next(shared.recipes) and not next(shared.characters)
     capacityReached = false
-    guildAliases = nil
+    guildAliases, guildAliasSignature = nil, nil
     records, job, dirty = {}, nil, true
     acceptedDuringBuild = {}
     visible, visibleGeneration, sourceDirectory, sourceScans, sourcePeerScans, sourceSync = nil, nil, nil, nil, nil, nil
+    visibleWanted, visibleVersion, projectionJob, projectionRequested = 0, -1, nil, false
+    for key in pairs(candidateOverrides) do candidateRecipes[key] = bundledCandidates[key] end
+    candidateOverrides, candidateGeneration = {}, candidateGeneration + 1
+    seededStore = nil
     generation = generation + 1
   end
   return shared
@@ -133,20 +165,35 @@ function Virtuous:ProfessionSharingWireScope()
   if identity and identity.server then return "virtuous@server-" .. identity.server end
   return self:GuildScope()
 end
-local function canonicalName(value)
-  if not guildAliases then
-    guildAliases = {}
+local function readGuildAliases()
+    local aliases = {}
+    local nativeIdentities = {}
     local function add(alias, name)
       if alias == "" then return end
-      if guildAliases[alias] == nil then guildAliases[alias] = name
-      elseif guildAliases[alias] ~= name then guildAliases[alias] = false end
+      if aliases[alias] == nil then aliases[alias] = name
+      elseif aliases[alias] ~= name then aliases[alias] = false end
     end
     local total = GetNumGuildMembers and tonumber((GetNumGuildMembers())) or 0
     for index = 1, total do
-      local name = GetGuildRosterInfo and GetGuildRosterInfo(index)
+      local info = GetGuildRosterInfo and { GetGuildRosterInfo(index) } or empty
+      local name, guid = info[1], info[17]
       name = type(name) == "string" and name:match("^[^-]+") or nil
       if name then add(normalized(name), name); add(normalized(name):match("^%S+"), name) end
+      if name and type(guid) == "string" and guid ~= "" then nativeIdentities[#nativeIdentities + 1] = normalized(name) .. "\031" .. guid end
     end
+    local signature = {}
+    for _, alias in ipairs(keys(aliases)) do signature[#signature + 1] = alias .. "\031" .. tostring(aliases[alias]) end
+    table.sort(nativeIdentities)
+    for _, identity in ipairs(nativeIdentities) do signature[#signature + 1] = "guid:" .. identity end
+    return aliases, table.concat(signature, "\030")
+end
+local function canonicalName(value, guid)
+  if guid and Virtuous.GuildPeerNameByGUID then
+    local verified = Virtuous:GuildPeerNameByGUID(guid)
+    if verified then return verified end
+  end
+  if not guildAliases then
+    guildAliases, guildAliasSignature = readGuildAliases()
   end
   local name = normalized(value)
   return guildAliases[name] or guildAliases[name:match("^%S+")] or value
@@ -429,6 +476,7 @@ local function mergeRecipe(shared, key, candidate)
   if not fitsBudget(key, payload, 0) then capacityReached = true; return false end
   if not previous then recipeCount = recipeCount + 1 end
   shared.recipes[key] = combined
+  updateCandidate(key, combined)
   applyBudget(key, payload, 0)
   return true
 end
@@ -451,27 +499,38 @@ local function record(shared, kind, key, value)
   return { key = key, revision = revision(value), hash = fingerprint(payload), payload = payload }
 end
 local function dirtyVisible()
-  visible, visibleGeneration = nil, nil
+  -- Keep the last complete projection while its replacement is built. Neither
+  -- incoming chunks nor a native scan may repeatedly restart that replacement.
+  visibleGeneration, visibleWanted = nil, visibleWanted + 1
 end
 
 function Virtuous:ProfessionSharingChanged()
   localRevision = localRevision + 1
-  dirty, job = true, nil
-  guildAliases = nil
+  dirty = true
   dirtyVisible()
 end
 
 function Virtuous:ProfessionSharingRosterChanged()
-  guildAliases = nil
+  local aliases, signature = readGuildAliases()
+  if signature == guildAliasSignature then return false end
+  guildAliases, guildAliasSignature = aliases, signature
   -- A delayed full guild name can change a formerly unresolved native alias.
   -- Migrate those identities incrementally before publishing another index.
-  dirty, job = true, nil
+  dirty = true
   dirtyVisible()
+  return true
 end
 
 function Virtuous:GetProfessionSharingRecords()
   if not guildStore() then return empty end
   return records
+end
+-- Native spell queries need candidate IDs, not the expensive provider/display
+-- projection. Callers must treat this map and its recipe rows as read-only.
+function Virtuous:GetSharedProfessionRecipeCandidates()
+  local shared = guildStore()
+  if not shared then return empty, candidateGeneration end
+  return bundled and candidateRecipes or shared.recipes, bundled and candidateGeneration or generation
 end
 function Virtuous:GetProfessionSharingGeneration() return generation end
 function Virtuous:GetProfessionSharingLocalRevision() return localRevision end
@@ -486,7 +545,11 @@ function Virtuous:AcceptProfessionSharingRecord(key, payload, sender)
   local ok, kind, candidate = protected(decode, shared, key, payload, sender)
   if not ok then return false end
   if kind == "c" then
-    candidate.name, candidate.realm = canonicalName(candidate.name), characterRealm(candidate.realm, candidate.guid)
+    if self.GuildCharacterIdentity then
+      local identity, _, reason = self:GuildCharacterIdentity(candidate.name, candidate.guid)
+      if not identity and reason == "guid_mismatch" then return false end
+    end
+    candidate.name, candidate.realm = canonicalName(candidate.name, candidate.guid), characterRealm(candidate.realm, candidate.guid)
     key = characterKey(candidate.name, candidate.realm, candidate.profession.id)
   end
   for _ = 1, 3 do
@@ -518,6 +581,7 @@ function Virtuous:AcceptProfessionSharingRecord(key, payload, sender)
         if kind == "r" then
           if not previous then recipeCount = recipeCount + 1 end
           shared.recipes[key] = combined
+          updateCandidate(key, combined)
         else
           if not previous then characterCount = characterCount + 1 end
           shared.characters[key] = combined
@@ -555,15 +619,17 @@ local function newCharacter(name, realm, guid, discordName, profession, at)
     or type(profession) ~= "table" or not integer(profession.id, 1) or not clean(profession.name, 100, true)
     or not integer(profession.rank or 0, 0, 10000) or not integer(profession.maxRank or 0, 0, 10000)
     or (profession.rank or 0) > (profession.maxRank or 0) or not validTime(at) then return nil end
-  return { name = canonicalName(name), realm = characterRealm(realm, guid), guid = guid, discordName = discordName,
+  return { name = canonicalName(name, guid), realm = characterRealm(realm, guid), guid = guid, discordName = discordName,
     profession = { id = profession.id, name = profession.name, rank = profession.rank or 0, maxRank = profession.maxRank or 0 },
     metaAt = at, completeAt = 0, removed = false, baseKnown = {}, facts = {} }
 end
 local function prepare(shared)
   if not budgetReady then
-    local bytes, facts, sizes, counts = 0, 0, {}, {}
+    local bytes, facts, sizes, counts, recipes, characters = 0, 0, {}, {}, 0, 0
     for _, kind in ipairs({ "r", "c" }) do
       for key, value in pairs(kind == "r" and shared.recipes or shared.characters) do
+        if kind == "r" then recipes = recipes + 1 else characters = characters + 1 end
+        if kind == "r" then updateCandidate(key, value) end
         local ok, payload = protected(encode, shared, kind, value)
         if ok then
           local observations = factCount(value)
@@ -574,14 +640,33 @@ local function prepare(shared)
       end
     end
     cacheBytes, cacheFacts, byteCosts, factCosts, budgetReady = bytes, facts, sizes, counts, true
+    recipeCount, characterCount = recipes, characters
     capacityReached = bytes > MAX_CACHE_BYTES or facts > MAX_CACHE_FACTS
+  end
+  -- The pinned public seed is present on every updated client. Fixed source
+  -- dates and rank make its wire hashes identical, so existing buckets skip
+  -- it between peers while older clients can still bootstrap missing rows.
+  if seededStore ~= shared then
+    for _, source in ipairs(bundledRecipes) do
+      local row = copyRecipe(source, bundled.updatedEpoch, 2)
+      if row then mergeData(shared, "r", recipeKey(row.profession.id, row.id), row) end
+      coroutine.yield()
+    end
+    seededStore = shared
   end
   -- Full names and realm aliases may become available after login. Merge the
   -- old identity before removing its key so its watermark cannot be orphaned.
-  for _, oldKey in ipairs(keys(shared.characters)) do
+  local characterKeys = {}
+  for oldKey in pairs(shared.characters) do characterKeys[#characterKeys + 1] = oldKey; coroutine.yield() end
+  for _, oldKey in ipairs(characterKeys) do
     local previous = shared.characters[oldKey]
-    if previous then
-    local name, realm = canonicalName(previous.name), characterRealm(previous.realm, previous.guid)
+    local rejectedGUID
+    if previous and Virtuous.GuildCharacterIdentity then
+      local identity, _, reason = Virtuous:GuildCharacterIdentity(previous.name, previous.guid)
+      rejectedGUID = not identity and reason == "guid_mismatch"
+    end
+    if previous and not rejectedGUID then
+    local name, realm = canonicalName(previous.name, previous.guid), characterRealm(previous.realm, previous.guid)
     local newKey = characterKey(name, realm, previous.profession.id)
     if newKey ~= oldKey then
       local moved = clone(previous); moved.name, moved.realm = name, realm
@@ -719,40 +804,85 @@ function Virtuous:PrepareProfessionSharingStep(limit)
   if sourceDirectory ~= VirtuousAddonDB.professionDirectory or sourceScans ~= VirtuousAddonDB.professionScans or
     sourcePeerScans ~= VirtuousAddonDB.professionPeerScans or sourceSync ~= VirtuousAddonDB.lastSyncAt then
     sourceDirectory, sourceScans, sourcePeerScans, sourceSync = VirtuousAddonDB.professionDirectory, VirtuousAddonDB.professionScans, VirtuousAddonDB.professionPeerScans, VirtuousAddonDB.lastSyncAt
-    dirty, job = true, nil
+    dirty = true
   end
   if dirty and not job then dirty = false; job = coroutine.create(function() prepare(shared) end) end
+  if projectionRequested and not projectionJob and startProjection then startProjection(shared) end
+  local started = debugprofilestop and debugprofilestop()
   for _ = 1, math.max(1, math.min(100, tonumber(limit) or 25)) do
-    if not job then return true end
-    local ok = coroutine.resume(job)
-    if not ok then job, dirty = nil, false; return false end
-    if coroutine.status(job) == "dead" then job = nil; return true end
+    -- Display work has its own timer on native clients. Network startup,
+    -- throttling or a missing peer must never hold the catalogue page empty.
+    -- The fallback keeps headless/older clients without timers functional.
+    local projection = not (C_Timer and C_Timer.After) and projectionJob
+    local worker = projectionTurn and projection or job
+    if not worker then worker = projection or job end
+    if not worker then break end
+    local ok = coroutine.resume(worker)
+    if not ok then
+      if worker == job then job, dirty = nil, false else projectionJob, projectionRequested = nil, false end
+      return false
+    end
+    if coroutine.status(worker) == "dead" then
+      if worker == job then job = nil else projectionJob = nil end
+    end
+    projectionTurn = not projectionTurn
+    if started and debugprofilestop() - started >= 1 then break end
   end
-  return false
+  -- A completed index snapshot can be used immediately even when another
+  -- change queued a follow-up pass or the display projection is still busy.
+  return job == nil
 end
 
 function Virtuous:HasSharedProfessionDirectory()
   local shared = guildStore()
-  return shared ~= nil and (next(shared.recipes) ~= nil or next(shared.characters) ~= nil)
+  return shared ~= nil and (#bundledRecipes > 0 or next(shared.recipes) ~= nil or next(shared.characters) ~= nil)
 end
 
-function Virtuous:VisibleProfessionDirectory()
-  local shared = guildStore()
-  if not shared then return empty end
-  local desktop = scopedDesktop() and VirtuousAddonDB.professionDirectory or empty
-  if visible and visibleGeneration == generation and visibleSource == desktop then return visible end
-  local result, indexed, providerKeys = {}, {}, {}
+function Virtuous:IsProfessionDirectoryLoading()
+  if not guildStore() then return false end
+  return projectionJob ~= nil or projectionRequested
+end
+
+local function projectDirectory(self, shared, desktop, incremental)
+  local result, indexed, positions, providerKeys, writable = {}, {}, {}, {}, {}
+  local verifiedProviders = {}
+  local work = 0
+  local function pace()
+    if incremental then
+      work = work + 1
+      if work >= 10 then work = 0; coroutine.yield() end
+    end
+  end
+  -- The immutable base is already indexed/sorted for the browser. Preserve
+  -- its row references; only metadata corrections and known providers need
+  -- private display rows. The derived browser can then reuse its base too.
+  for _, source in ipairs(bundledRecipes) do
+    local key = recipeKey(source.profession.id, source.id)
+    result[#result + 1], indexed[key], positions[key], providerKeys[key] = source, source, #result + 1, {}
+    pace()
+  end
+  local function mutableRow(key, row)
+    if not writable[key] then
+      row = clone(row); row.profession = clone(row.profession); row.crafters = {}
+      indexed[key], result[positions[key]], writable[key] = row, row, true
+    end
+    return row
+  end
   local metadataAt = epoch((VirtuousAddonDB.professionCatalogue or {}).updatedAt) or epoch(VirtuousAddonDB.professionDirectorySyncedAt) or epoch(VirtuousAddonDB.lastSyncAt)
   local function add(source, desktopSource)
     if type(source) ~= "table" or not source.profession or not source.id then return end
-    local candidate = desktopSource and metadataAt and copyRecipe(source, metadataAt, 2) or source
-    if not candidate then return end
     local key = recipeKey(source.profession.id, source.id)
+    local seed = bundledCandidates[key]
+    local candidate = seed and sameMetadata(source, seed) and seed or
+      (desktopSource and metadataAt and copyRecipe(source, metadataAt, 2) or source)
+    if not candidate then return end
     local row = indexed[key]
+    if row == candidate then return row, key end
     if not row then
       row = clone(candidate); row.profession = clone(candidate.profession); row.crafters = {}
-      indexed[key], providerKeys[key], result[#result + 1] = row, {}, row
+      positions[key], indexed[key], providerKeys[key], result[#result + 1], writable[key] = #result + 1, row, {}, row, true
     else
+      row = mutableRow(key, row)
       local combined = mergeRecipeValues(row, candidate)
       for field, value in pairs(combined) do row[field] = value end
     end
@@ -760,38 +890,71 @@ function Virtuous:VisibleProfessionDirectory()
   end
   -- Desktop metadata remains immediately usable while incremental peer
   -- preparation runs. Provider observations below apply original scan dates.
-  for _, source in ipairs(desktop) do add(source, true) end
-  for _, source in pairs(shared.recipes) do add(source) end
+  for _, source in ipairs(desktop) do add(source, true); pace() end
+  for _, source in pairs(shared.recipes) do add(source); pace() end
+  local function providerName(character)
+    local known = verifiedProviders[character]
+    if known ~= nil then return known ~= false and known or nil end
+    local identity, name, reason
+    if self.GuildCharacterIdentity then identity, name, reason = self:GuildCharacterIdentity(character.name, character.guid)
+    elseif self.GuildPeerIdentity then identity = self:GuildPeerIdentity(character.name)
+    else identity = normalized(character.name) end
+    if identity then
+      known = name or character.name
+      verifiedProviders[character] = known
+      return known
+    end
+    verifiedProviders[character] = false
+    -- Fixed, bounded local diagnostics make a dropped provider distinguishable
+    -- from a missing recipe transfer without logging any account/action data.
+    local diagnostic = VirtuousAddonDB.professionSyncStatus
+    if type(diagnostic) ~= "table" then diagnostic = {}; VirtuousAddonDB.professionSyncStatus = diagnostic end
+    local allowed = { ambiguous_name = true, unknown_member = true, guid_mismatch = true, not_guild = true }
+    reason = allowed[reason] and reason or "unknown_member"
+    if type(diagnostic.omittedCrafterReasons) ~= "table" then diagnostic.omittedCrafterReasons = {} end
+    diagnostic.omittedCrafters = math.min(1000000, (tonumber(diagnostic.omittedCrafters) or 0) + 1)
+    diagnostic.omittedCrafterReasons[reason] = math.min(1000000, (tonumber(diagnostic.omittedCrafterReasons[reason]) or 0) + 1)
+    diagnostic.lastOmittedName = tostring(character.name or ""):gsub("%c", ""):sub(1, 160)
+    diagnostic.lastOmittedAt, diagnostic.lastOmittedReason = time(), reason
+  end
   local function provider(character, recipeId, at)
-    if self.GuildPeerIdentity and not self:GuildPeerIdentity(character.name) then return end
+    local name = providerName(character)
+    if not name then return end
     local key = recipeKey(character.profession.id, recipeId)
     local row = indexed[key]
     if not row then return end
-    local identity = normalized(character.name) .. "\031" .. canonicalRealm(character.realm)
+    local identity = normalized(name) .. "\031" .. canonicalRealm(character.realm)
     if providerKeys[key][identity] then return end
     providerKeys[key][identity] = true
-    row.crafters[#row.crafters + 1] = { characterName = character.name, realm = character.realm, discordName = character.discordName or "",
+    row = mutableRow(key, row)
+    row.crafters[#row.crafters + 1] = { characterName = name, characterGuid = character.guid, realm = character.realm, discordName = character.discordName or "",
       rank = character.profession.rank, maxRank = character.profession.maxRank, scannedAt = date("!%Y-%m-%dT%H:%M:%SZ", at),
       updatedAt = date("!%Y-%m-%dT%H:%M:%SZ", character.updatedAt or at), guildShared = true }
   end
   local resolvedCharacters = {}
   for _, character in pairs(shared.characters) do
-    local name, realm = canonicalName(character.name), characterRealm(character.realm, character.guid)
+    local verifiedName = providerName(character)
+    if verifiedName then
+    local name, realm = canonicalName(character.name, character.guid), characterRealm(character.realm, character.guid)
     local key = characterKey(name, realm, character.profession.id)
     local value = character
     if name ~= character.name or realm ~= character.realm then value = clone(character); value.name, value.realm = name, realm end
     if resolvedCharacters[key] then value = mergeCharacter(resolvedCharacters[key], value) end
     resolvedCharacters[key] = value
+    verifiedProviders[value] = verifiedName
+    end
+    pace()
   end
   for _, character in pairs(resolvedCharacters) do
     for id in pairs(character.baseKnown or {}) do
       local fact = character.facts[id]
       if not fact then provider(character, id, character.completeAt) end
+      pace()
     end
-    for id, fact in pairs(character.facts or {}) do if fact.known then provider(character, id, fact.at) end end
+    for id, fact in pairs(character.facts or {}) do if fact.known then provider(character, id, fact.at) end; pace() end
   end
   for _, source in ipairs(desktop) do
-    local row, key = add(source, true)
+    local row = source.profession and indexed[recipeKey(source.profession.id, source.id)]
     if row then
       for _, crafter in ipairs(source.crafters or {}) do
         local at = epoch(crafter.scannedAt)
@@ -805,10 +968,82 @@ function Virtuous:VisibleProfessionDirectory()
             provider(character, source.id, at)
           end
         end
+        pace()
       end
     end
+    pace()
   end
-  table.sort(result, function(a, b) if a.profession.id ~= b.profession.id then return a.profession.id < b.profession.id end; return a.id < b.id end)
-  visible, visibleGeneration, visibleSource = result, generation, desktop
+  local function less(a, b) if a.profession.id ~= b.profession.id then return a.profession.id < b.profession.id end; return a.id < b.id end
+  if incremental then
+    -- table.sort cannot yield through its C comparator in Lua 5.1. Merge sort
+    -- keeps even a 20,000-recipe display within the same small work slices.
+    local width, buffer = 1, {}
+    while width < #result do
+      for first = 1, #result, width * 2 do
+        local left, middle = first, math.min(first + width, #result + 1)
+        local right, finish = middle, math.min(first + width * 2, #result + 1)
+        for at = first, finish - 1 do
+          if left < middle and (right >= finish or not less(result[right], result[left])) then
+            buffer[at], left = result[left], left + 1
+          else buffer[at], right = result[right], right + 1 end
+          pace()
+        end
+      end
+      result, buffer, width = buffer, result, width * 2
+    end
+  else table.sort(result, less) end
+  return result
+end
+
+startProjection = function(shared)
+  local desktop = scopedDesktop() and VirtuousAddonDB.professionDirectory or empty
+  if visible and visibleGeneration == generation and visibleSource == desktop and visibleVersion == visibleWanted then
+    projectionRequested = false; return
+  end
+  local wanted, snapshotGeneration = visibleWanted, generation
+  projectionJob = coroutine.create(function()
+    local result = projectDirectory(Virtuous, shared, desktop, true)
+    if guildStore() ~= shared or wanted < visibleVersion then return end
+    visible, visibleGeneration, visibleSource, visibleVersion = result, snapshotGeneration, desktop, wanted
+    projectionRequested = wanted ~= visibleWanted or snapshotGeneration ~= generation
+    if Virtuous.ProfessionSharingRefreshNeeded then Virtuous:ProfessionSharingRefreshNeeded() end
+  end)
+  if C_Timer and C_Timer.After then
+    local task = projectionJob
+    local function step()
+      if projectionJob ~= task then return end
+      if guildStore() ~= shared or projectionJob ~= task then return end
+      if InCombatLockdown and InCombatLockdown() then C_Timer.After(1, step); return end
+      local started = debugprofilestop and debugprofilestop()
+      for _ = 1, 25 do
+        local ok = coroutine.resume(task)
+        if not ok then projectionJob, projectionRequested = nil, false; return end
+        if coroutine.status(task) == "dead" then
+          if projectionJob == task then projectionJob = nil end
+          if projectionRequested then startProjection(shared) end
+          return
+        end
+        if started and debugprofilestop() - started >= 1 then break end
+      end
+      C_Timer.After(0.01, step)
+    end
+    C_Timer.After(0, step)
+  end
+end
+
+function Virtuous:VisibleProfessionDirectory(background)
+  local shared = guildStore()
+  if not shared then return empty end
+  local desktop = scopedDesktop() and VirtuousAddonDB.professionDirectory or empty
+  if visible and visibleGeneration == generation and visibleSource == desktop and visibleVersion == visibleWanted then return visible end
+  if background then
+    projectionRequested = true
+    if not projectionJob then startProjection(shared) end
+    return visible or bundledRecipes
+  end
+  -- Existing synchronous callers retain their immediate-result contract.
+  projectionJob, projectionRequested = nil, false
+  visible = projectDirectory(self, shared, desktop, false)
+  visibleGeneration, visibleSource, visibleVersion = generation, desktop, visibleWanted
   return visible
 end

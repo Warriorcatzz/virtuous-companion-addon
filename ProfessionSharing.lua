@@ -12,6 +12,27 @@ local lastDataGeneration
 local leases = {}
 local function now() return GetTime() end
 local function combat() return InCombatLockdown and InCombatLockdown() end
+local function status()
+  if type(VirtuousAddonDB) ~= "table" then return nil end
+  if type(VirtuousAddonDB.professionSyncStatus) ~= "table" then VirtuousAddonDB.professionSyncStatus = {} end
+  local value = VirtuousAddonDB.professionSyncStatus
+  if type(value.rejected) ~= "table" then value.rejected = {} end
+  return value
+end
+local function rejected(reason)
+  local value = status()
+  if value then
+    value.rejected[reason] = math.min(1000000, (tonumber(value.rejected[reason]) or 0) + 1)
+    value.lastRejectedAt, value.lastRejection = time(), reason
+  end
+end
+local function received(message, channel, sender)
+  local value = status()
+  if value then
+    value.lastReceiveAt, value.lastReceiveSender = time(), tostring(sender or ""):sub(1, 160)
+    value.lastReceiveType, value.lastReceiveChannel = message:sub(1, 1), tostring(channel or ""):sub(1, 16)
+  end
+end
 local function hash(value, incremental)
   local a, b, rolling = 1, 0, 5381
   for i = 1, #value do
@@ -41,7 +62,15 @@ local function number(value, maximum, minimum)
 end
 local function send(message, channel, target)
   if not scope or Virtuous:GuildScope() ~= scope or combat() then return false end
-  return Virtuous:TryGuildAddonSend(PREFIX, message, channel or "WHISPER", target)
+  local sent = Virtuous:TryGuildAddonSend(PREFIX, message, channel or "WHISPER", target)
+  if sent then
+    local value = status()
+    if value then
+      value.lastSentAt, value.lastSentType = time(), message:sub(1, 1)
+      value.lastSentTarget = target and tostring(target):sub(1, 160) or nil
+    end
+  end
+  return sent
 end
 local function closeSession(delay)
   currentSession, waitingOffer = nil, nil
@@ -55,9 +84,10 @@ local function queue(s, message)
   return true
 end
 local function session(id, sender, address, initiator, negotiatedScope, canonical)
-  return { id = id, peer = sender, address = address, initiator = initiator, source = canonical and index or legacyIndex,
-    wireScope = negotiatedScope or scopeHash,
-    localRevision = Virtuous.GetProfessionSharingLocalRevision and Virtuous:GetProfessionSharingLocalRevision(),
+  local source = canonical and index or legacyIndex
+  return { id = id, peer = sender, address = address, initiator = initiator, source = source,
+    wireScope = negotiatedScope or scopeHash, canonical = canonical,
+    localRevision = source.localRevision,
     control = {}, streams = {}, wanted = {}, bucketHashes = {}, bucketCount = 0,
     completed = {}, completedOrder = {}, nextBucket = 1, last = now(), started = now(), ready = false, finishAt = 0 }
 end
@@ -81,7 +111,7 @@ local function ready(s)
   announceBuckets(s)
 end
 local function field(value) return #value .. ":" .. value end
-local function legacyRecord(record)
+local function legacyRecord(record, incremental)
   -- The second envelope field is the guild scope. Legacy peers require its
   -- exact old spelling; canonical sessions use the stable server spelling.
   local payload = record.payload
@@ -93,13 +123,19 @@ local function legacyRecord(record)
   if payload:sub(finish + 1, finish + tonumber(length)) == scope then return record end
   payload = payload:sub(1, first - 1) .. field(scope) .. payload:sub(finish + tonumber(length) + 1)
   if #payload > MAX_BYTES then return record end
-  return { payload = payload, hash = hash(payload), revision = record.revision }
+  return { payload = payload, hash = hash(payload, incremental), revision = record.revision }
 end
 local function batchSize(entry) return #tostring(#entry.key) + 1 + #entry.key + #tostring(entry.size) + 1 + entry.size end
 local function delta(previous, value)
   local prefix, suffix, length = 0, 0, math.min(#previous, #value)
-  while prefix < length and previous:byte(prefix + 1) == value:byte(prefix + 1) do prefix = prefix + 1 end
-  while suffix < length - prefix and previous:byte(#previous - suffix) == value:byte(#value - suffix) do suffix = suffix + 1 end
+  while prefix < length and previous:byte(prefix + 1) == value:byte(prefix + 1) do
+    prefix = prefix + 1
+    if prefix % 4096 == 0 then coroutine.yield() end
+  end
+  while suffix < length - prefix and previous:byte(#previous - suffix) == value:byte(#value - suffix) do
+    suffix = suffix + 1
+    if suffix % 4096 == 0 then coroutine.yield() end
+  end
   return field(tostring(prefix)) .. field(tostring(suffix)) .. field(value:sub(prefix + 1, #value - suffix))
 end
 local function startStream(s, kind, key, payload, fingerprint)
@@ -114,55 +150,62 @@ local function prepareIndex()
   local source = Virtuous:GetProfessionSharingRecords()
   local generation = Virtuous.GetProfessionSharingGeneration and Virtuous:GetProfessionSharingGeneration() or 0
   if index and index.source == source and index.generation == generation then return end
-  if not indexing or indexing.source ~= source or indexing.generation ~= generation then
-    indexing = { source = source, generation = generation, records = {}, buckets = {}, count = 0,
-      legacy = { source = source, generation = generation, records = {}, buckets = {} } }
+  if not indexing then
+    local localRevision = Virtuous.GetProfessionSharingLocalRevision and Virtuous:GetProfessionSharingLocalRevision()
+    indexing = { source = source, generation = generation, localRevision = localRevision, records = {}, buckets = {}, count = 0,
+      legacy = { source = source, generation = generation, localRevision = localRevision, records = {}, buckets = {} } }
     for i = 1, BUCKETS do
       indexing.buckets[i] = { keys = {} }
       indexing.legacy.buckets[i] = { keys = indexing.buckets[i].keys }
     end
+    local work = indexing
+    work.job = coroutine.create(function()
+      -- Finish a coherent snapshot even while incoming records advance the
+      -- live generation. Restarting on every recipe can prevent an index
+      -- from ever becoming available during a large transfer.
+      for key, record in pairs(work.source) do
+        work.count = work.count + 1
+        assert(work.count <= MAX_RECORDS, "Profession index too large")
+        if validKey(key) and digest(record.hash) and type(record.payload) == "string" and #record.payload <= MAX_BYTES
+          and type(record.revision) == "number" and record.revision == math.floor(record.revision) then
+          work.records[key] = record
+          work.legacy.records[key] = legacyRecord(record, true)
+          local bucket = tonumber(hash(key):sub(1, 8), 16) % BUCKETS + 1
+          local keys = work.buckets[bucket].keys; keys[#keys + 1] = key
+        end
+        coroutine.yield()
+      end
+      for i = 1, BUCKETS do
+        local bucket, legacyBucket = work.buckets[i], work.legacy.buckets[i]
+        table.sort(bucket.keys)
+        local rows, legacyRows = {}, {}
+        for n, key in ipairs(bucket.keys) do
+          local record, legacy = work.records[key], work.legacy.records[key]
+          rows[#rows + 1] = key .. "," .. string.format("%.0f", record.revision) .. "," .. record.hash .. "," .. #record.payload .. "\n"
+          legacyRows[#legacyRows + 1] = key .. "," .. string.format("%.0f", legacy.revision) .. "," .. legacy.hash .. "," .. #legacy.payload .. "\n"
+          if n % 25 == 0 then coroutine.yield() end
+        end
+        bucket.payload = table.concat(rows); bucket.hash = hash(bucket.payload, true)
+        legacyBucket.payload = table.concat(legacyRows); legacyBucket.hash = hash(legacyBucket.payload, true)
+        coroutine.yield()
+      end
+      local hashes = {}; for i = 1, BUCKETS do hashes[i] = work.buckets[i].hash end
+      work.root = hash(table.concat(hashes))
+      hashes = {}; for i = 1, BUCKETS do hashes[i] = work.legacy.buckets[i].hash end
+      work.legacy.root = hash(table.concat(hashes))
+    end)
   end
   local work = indexing
-  if not work.finalize then
-    for _ = 1, 25 do
-      local key, record = next(source, work.cursor)
-      work.cursor = key
-      if not key then work.finalize = 1; break end
-      work.count = work.count + 1
-      if work.count > MAX_RECORDS then indexing = nil; return end
-      if validKey(key) and digest(record.hash) and type(record.payload) == "string" and #record.payload <= MAX_BYTES
-        and type(record.revision) == "number" and record.revision == math.floor(record.revision) then
-        work.records[key] = record
-        work.legacy.records[key] = legacyRecord(record)
-        local bucket = tonumber(hash(key):sub(1, 8), 16) % BUCKETS + 1
-        local keys = work.buckets[bucket].keys; keys[#keys + 1] = key
-      end
+  local started = debugprofilestop and debugprofilestop()
+  for _ = 1, 25 do
+    local ok = coroutine.resume(work.job)
+    if not ok then rejected("index"); indexing = nil; return end
+    if coroutine.status(work.job) == "dead" then
+      legacyIndex, work.legacy, work.job = work.legacy, nil, nil
+      index, indexing = work, nil
+      return
     end
-    return
-  end
-  local bucket = work.buckets[work.finalize]
-  table.sort(bucket.keys)
-  local rows = {}
-  for _, key in ipairs(bucket.keys) do
-    local record = work.records[key]
-    rows[#rows + 1] = key .. "," .. string.format("%.0f", record.revision) .. "," .. record.hash .. "," .. #record.payload .. "\n"
-  end
-  bucket.payload = table.concat(rows); bucket.hash = hash(bucket.payload)
-  rows = {}
-  local legacyBucket = work.legacy.buckets[work.finalize]
-  for _, key in ipairs(bucket.keys) do
-    local record = work.legacy.records[key]
-    rows[#rows + 1] = key .. "," .. string.format("%.0f", record.revision) .. "," .. record.hash .. "," .. #record.payload .. "\n"
-  end
-  legacyBucket.payload = table.concat(rows); legacyBucket.hash = hash(legacyBucket.payload)
-  work.finalize = work.finalize + 1
-  if work.finalize > BUCKETS then
-    local hashes = {}; for i = 1, BUCKETS do hashes[i] = work.buckets[i].hash end
-    work.root = hash(table.concat(hashes))
-    hashes = {}; for i = 1, BUCKETS do hashes[i] = work.legacy.buckets[i].hash end
-    work.legacy.root = hash(table.concat(hashes))
-    legacyIndex, work.legacy = work.legacy, nil
-    index, indexing = work, nil
+    if started and debugprofilestop() - started >= 1 then return end
   end
 end
 local function manifest(s, stream, payload)
@@ -225,7 +268,7 @@ local function batch(s, stream, payload)
     assert(valid, "Invalid profession dataset")
     s.wanted[entry.key] = nil
     if changed then
-      refreshAt = refreshAt or (now() + 1)
+      refreshAt = refreshAt or (now() + 3)
       if Virtuous.ScheduleProfessionRecipePull then Virtuous:ScheduleProfessionRecipePull() end
     end
     coroutine.yield()
@@ -243,7 +286,7 @@ local function complete(s, stream)
       assert(valid, "Invalid profession dataset")
       s.wanted[stream.key] = nil
       if changed then
-        refreshAt = refreshAt or (now() + 1)
+        refreshAt = refreshAt or (now() + 3)
         if Virtuous.ScheduleProfessionRecipePull then Virtuous:ScheduleProfessionRecipePull() end
       end
     end
@@ -259,6 +302,15 @@ function Virtuous:ResetProfessionSharing()
   index, legacyIndex, indexing, currentSession, offer, waitingOffer, refreshAt = nil, nil, nil, nil, nil, nil, nil
   lastDataGeneration = nil
   leases = {}
+end
+function Virtuous:ProfessionSharingStatus()
+  local value = status() or {}
+  value.phase = currentSession and (currentSession.ready and "exchange" or "handshake")
+    or (waitingOffer and "waiting" or (indexing and "indexing" or (scope and "idle" or "unavailable")))
+  value.peer = currentSession and currentSession.address or (waitingOffer and waitingOffer.address)
+  value.indexGeneration = index and index.generation or nil
+  value.dataGeneration = Virtuous.GetProfessionSharingGeneration and Virtuous:GetProfessionSharingGeneration()
+  return value
 end
 function Virtuous:StartProfessionSharing()
   local current = self:GuildScope()
@@ -286,9 +338,15 @@ function Virtuous:StartProfessionSharing()
 end
 
 function Virtuous:ReceiveProfessionMessage(prefix, message, channel, sender)
-  if prefix ~= PREFIX or type(message) ~= "string" or #message > 240 or not scope or self:GuildScope() ~= scope then return end
+  if prefix ~= PREFIX or type(message) ~= "string" then return end
+  received(message, channel, sender)
+  if #message > 240 then rejected("frame"); return end
+  if not scope or self:GuildScope() ~= scope then rejected("scope"); return end
   local identity = self:GuildPeerIdentity(sender)
-  if not identity or identity == self:GuildPeerIdentity(UnitName("player")) or hash(identity) == selfId then return end
+  if not identity then rejected("identity"); return end
+  if identity == self:GuildPeerIdentity(UnitName("player")) or hash(identity) == selfId then return end
+  local diagnostic = status()
+  if diagnostic then diagnostic.lastPeerReceiveAt, diagnostic.lastPeerSender, diagnostic.lastPeerType = time(), tostring(sender):sub(1, 160), message:sub(1, 1) end
   if channel == "GUILD" then
     local remoteScope, remoteBuild, root = message:match("^S|([%da-f]+)|(%d+)|([%da-f]+)$")
     local expectedScope = scopeHash
@@ -297,13 +355,15 @@ function Virtuous:ReceiveProfessionMessage(prefix, message, channel, sender)
       local claim
       remoteScope, remoteBuild, root, claim = message:match("^T|([%da-f]+)|(%d+)|([%da-f]+)|([%da-f]+)$")
       if not remoteScope then remoteScope, remoteBuild, root = message:match("^T|([%da-f]+)|(%d+)|([%da-f]+)$"); claim = "0" end
-      if remoteScope and not compatibleClub(claim) then return end
+      if remoteScope and not compatibleClub(claim) then rejected("scope"); return end
       expectedScope = wireScopeHash
     end
     if remoteScope then
       local source = canonical and index or legacyIndex
-      if remoteScope ~= expectedScope or remoteBuild ~= build or not digest(root) or not source or source.root == root
-        or currentSession or waitingOffer or (leases[identity] or 0) > now() or combat() then return end
+      if remoteScope ~= expectedScope then rejected("scope"); return end
+      if remoteBuild ~= build then rejected("build"); return end
+      if not digest(root) then rejected("frame"); return end
+      if not source or source.root == root or currentSession or waitingOffer or (leases[identity] or 0) > now() or combat() then return end
       if not offer or identity < offer.peer then offer = { peer = identity, address = sender, wireScope = remoteScope, canonical = canonical, due = now() + 1 + math.random() * 5 } end
       return
     end
@@ -315,29 +375,49 @@ function Virtuous:ReceiveProfessionMessage(prefix, message, channel, sender)
       local claim
       target, root, negotiatedScope, claim = message:match("^O|([%da-f]+)|([%da-f]+)|([%da-f]+)|([%da-f]+)$")
       if not target then target, root, negotiatedScope = message:match("^O|([%da-f]+)|([%da-f]+)|([%da-f]+)$"); claim = "0" end
-      if negotiatedScope ~= wireScopeHash or not compatibleClub(claim) then return end
+      if negotiatedScope ~= wireScopeHash or not compatibleClub(claim) then rejected("scope"); return end
     end
     local source = canonicalOffer and index or legacyIndex
     if not digest(target) or not digest(root) or not source then return end
     if offer and hash(offer.peer) == target then leases[offer.peer] = now() + 45; offer = nil end
-    if target ~= selfId or currentSession or waitingOffer or source.root == root or combat() then return end
+    if target ~= selfId or currentSession or source.root == root or combat() then return end
+    if waitingOffer then
+      -- Two peers may broadcast their offers in the same frame. Elect one
+      -- initiator instead of both waiting for a handshake that never comes.
+      -- Older peers cannot break this tie, so start a handshake here and
+      -- resolve simultaneous handshakes below when both peers are updated.
+      if waitingOffer.peer ~= identity then return end
+      waitingOffer = nil
+    end
     serial = serial + 1
     local id = hash(selfId .. tostring(time()) .. serial):sub(1, 12)
     currentSession = session(id, identity, sender, true, negotiatedScope, canonicalOffer)
+    offer = nil
     queue(currentSession, handshake(currentSession))
     return
   end
   if channel ~= "WHISPER" or combat() then return end
   local sid, remoteScope, remoteBuild, root = message:match("^A|([%da-f]+)|([%da-f]+)|(%d+)|([%da-f]+)$")
   if sid then
-    if #sid ~= 12 or (remoteScope ~= scopeHash and remoteScope ~= wireScopeHash) or remoteBuild ~= build or not digest(root) or not index then return end
+    if #sid ~= 12 or not digest(root) then rejected("frame"); return end
+    if remoteScope ~= scopeHash and remoteScope ~= wireScopeHash then rejected("scope"); return end
+    if remoteBuild ~= build then rejected("build"); return end
+    if not index then return end
     if not currentSession then
-      if not waitingOffer or waitingOffer.peer ~= identity or waitingOffer.wireScope ~= remoteScope or now() - waitingOffer.at > 20 then return end
+      if not waitingOffer or waitingOffer.peer ~= identity or waitingOffer.wireScope ~= remoteScope or now() - waitingOffer.at > 20 then rejected("handshake"); return end
       currentSession = session(sid, identity, sender, false, remoteScope, waitingOffer.canonical); waitingOffer = nil
+      queue(currentSession, handshake(currentSession))
+    elseif currentSession.peer == identity and currentSession.id ~= sid and currentSession.initiator and not currentSession.ready then
+      -- Both updated peers may initiate after reciprocal offers. Keep the
+      -- lower identity's session; an older waiting peer simply accepts our
+      -- first A and needs no protocol update to participate.
+      if selfId < hash(identity) then return end
+      local canonical = remoteScope == wireScopeHash and (wireScopeHash ~= scopeHash or currentSession.canonical)
+      currentSession = session(sid, identity, sender, false, remoteScope, canonical)
       queue(currentSession, handshake(currentSession))
     end
     local s = currentSession
-    if s.id ~= sid or s.peer ~= identity or s.wireScope ~= remoteScope then return end
+    if s.id ~= sid or s.peer ~= identity or s.wireScope ~= remoteScope then rejected("handshake"); return end
     s.last, s.remoteRoot = now(), root
     if not s.initiator then queue(s, handshake(s)) end
     ready(s); return
@@ -455,12 +535,12 @@ local function workSession(s)
   if not Virtuous:GuildPeerIdentity(s.address) or now() - s.last > 60 or now() - s.started > 900 then closeSession(); return end
   if s.job then
     local ok = coroutine.resume(s.job)
-    if not ok then closeSession(); return end
+    if not ok then rejected("record"); closeSession(); return end
     if coroutine.status(s.job) == "dead" then s.job = nil end
   end
   if s.buildJob then
     local ok = coroutine.resume(s.buildJob)
-    if not ok then closeSession(); return end
+    if not ok then rejected("record"); closeSession(); return end
     if coroutine.status(s.buildJob) == "dead" then s.buildJob = nil end
   end
   local localRevision = Virtuous.GetProfessionSharingLocalRevision and Virtuous:GetProfessionSharingLocalRevision()
@@ -584,10 +664,13 @@ frame:SetScript("OnUpdate", function(_, delta)
   local generation = Virtuous.GetProfessionSharingGeneration and Virtuous:GetProfessionSharingGeneration()
   if generation ~= lastDataGeneration then
     lastDataGeneration = generation
-    refreshAt = refreshAt or (now() + 1)
-    if Virtuous.ScheduleProfessionRecipePull then Virtuous:ScheduleProfessionRecipePull() end
+    refreshAt = refreshAt or (now() + 3)
   end
-  if refreshAt and now() >= refreshAt then refreshAt = nil; if Virtuous.Refresh then Virtuous:Refresh() end end
+  if refreshAt and now() >= refreshAt then
+    refreshAt = nil
+    if Virtuous.ProfessionSharingRefreshNeeded then Virtuous:ProfessionSharingRefreshNeeded()
+    elseif Virtuous.Refresh then Virtuous:Refresh() end
+  end
   if currentSession then workSession(currentSession); return end
   if waitingOffer then if now() - waitingOffer.at > 20 then waitingOffer = nil end; return end
   for peer, deadline in pairs(leases) do if deadline <= now() then leases[peer] = nil end end
@@ -607,7 +690,9 @@ frame:SetScript("OnUpdate", function(_, delta)
   if now() >= nextDiscovery then
     if send("S|" .. scopeHash .. "|" .. build .. "|" .. legacyIndex.root, "GUILD") then
       nextDiscovery = now() + 180 + math.random() * 60
-      canonicalDiscovery = wireScopeHash ~= scopeHash or nil
+      -- A peer's late guild/realm metadata can use a different legacy scope
+      -- even when ours is already canonical. Advertise both P1 variants.
+      canonicalDiscovery = true
     end
   end
 end)

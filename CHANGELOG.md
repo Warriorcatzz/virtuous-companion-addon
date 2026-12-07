@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.13.5 - 2026-12-07
+
+- Ship the public 2,494-recipe ForeverDB catalogue inside the addon, available immediately without a desktop app or a peer download.
+- Reuse precomputed recipe search and sorting data, and update character crafters through small overlays.
+- Keep desktop catalogue corrections optional and avoid transferring common bundled recipes between updated peers.
+- Simplify the grey header navigation and hide the native voice control while Companion pages are open.
+- Match cached crafter names through verified native guild character GUIDs, including ambiguous short roleplay names.
+
+## 0.13.4 - 2026-12-07
+
+- Move the Companion navigation into the grey guild-window header and give its content pages more vertical space.
+
+## 0.13.3 - 2026-12-07
+
+- Keep all twelve profession filters available while the guild recipe catalogue loads.
+- Load the profession browser independently of background peer transfers.
+- Show a loading indicator until the background catalogue has finished instead of presenting local recipes as the complete catalogue.
+
+## 0.13.2 - 2026-12-07
+
+- Split recipe detection, catalogue rendering and sync indexing into small background work steps.
+- Reuse native spell queries until recipe or skill events invalidate them, and skip catalogue rendering while the guild panel is hidden.
+- Let sync indexes finish while new records arrive and resolve simultaneous peer offers without waiting for a timeout.
+- Advertise the compatible server scope consistently so peers with different available guild metadata can discover each other.
+- Keep bounded sync diagnostics for troubleshooting without background chat messages.
+
 ## 0.13.1 - 2026-12-07
 
 - Let addon-only members detect their own learned recipes from recipe information shared by guild members, including cached desktop data.

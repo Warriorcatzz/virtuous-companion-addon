@@ -82,6 +82,24 @@ local function button(parent, text, width, onClick)
   return control
 end
 
+local function navigationButton(parent, text, width, onClick)
+  local control = CreateFrame("Button", nil, parent)
+  control:SetSize(width, 24)
+  control.VirtuousNavText = control:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  control.VirtuousNavText:SetAllPoints(control)
+  control.VirtuousNavText:SetText(text)
+  control.VirtuousNavText:SetJustifyH("CENTER")
+  control.VirtuousNavLine = control:CreateTexture(nil, "OVERLAY")
+  control.VirtuousNavLine:SetColorTexture(unpack(COLORS.gold))
+  control.VirtuousNavLine:SetPoint("BOTTOMLEFT", 8, 0)
+  control.VirtuousNavLine:SetPoint("BOTTOMRIGHT", -8, 0)
+  control.VirtuousNavLine:SetHeight(2)
+  control.VirtuousNavLine:Hide()
+  control:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+  control:SetScript("OnClick", onClick)
+  return control
+end
+
 local function input(parent, multiline, width, height)
   local box = CreateFrame("EditBox", nil, parent, "BackdropTemplate")
   box:SetSize(width, height)
@@ -143,7 +161,13 @@ local function setTabState()
   if window.memberNavigation then
     window.memberNavigation:SetShown(activePage ~= "officer")
     local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
-    for name, control in pairs(window.memberButtons) do control:SetEnabled(name ~= activePage and (name ~= "tickets" or memberActionsAvailable())) end
+    for name, control in pairs(window.memberButtons) do
+      local selected = name == activePage
+      local available = name ~= "tickets" or memberActionsAvailable()
+      control:SetEnabled(not selected and available)
+      if control.VirtuousNavText then control.VirtuousNavText:SetTextColor(unpack(selected and COLORS.gold or (available and { 0.88, 0.87, 0.83 } or COLORS.muted))) end
+      if control.VirtuousNavLine then control.VirtuousNavLine:SetShown(selected) end
+    end
   end
   -- Companion replaces the content without changing Blizzard's display mode.
   -- Its previous tab must stop looking selected while our page is active.
@@ -195,6 +219,7 @@ local NATIVE_CONTENT_KEYS = {
   "StreamDropdown",
   "CommunityMemberListDropdown",
   "GuildMemberListDropdown",
+  "VoiceChatHeadset",
   "CommunitiesControlFrame",
   "GuildBenefitsFrame",
   "GuildPreferredPlaySettingsFrame",
@@ -633,14 +658,15 @@ end
 
 local function refreshProfessions()
   local page = window.pages.professions
-  if not page or not page.rows or not page:IsShown() then return end
+  if not page or not page.rows or not page:IsShown() or not window:IsShown()
+    or (window.IsVisible and not window:IsVisible()) then return end
   local professions = Virtuous.GetCharacterProfessions and Virtuous:GetCharacterProfessions() or {}
   local own = {}
   for _, profession in ipairs(professions) do
     own[#own + 1] = displayText(profession.name) .. string.format(" %d/%d", profession.rank or 0, profession.maxRank or 0)
   end
   page.own:SetText(#own > 0 and table.concat(own, "   /   ") or "Your professions are still loading.")
-  local catalogue = VirtuousAddonDB.professionCatalogue
+  local catalogue = VirtuousAddonDB.professionCatalogue or (Virtuous.GetBundledProfessionCatalogue and Virtuous:GetBundledProfessionCatalogue())
   page.credit:SetShown(type(catalogue) == "table" and catalogue.sourceUrl ~= nil)
   page.help:SetText(Virtuous.ProfessionStatus and Virtuous:ProfessionStatus() or "Waiting for guild recipe information.")
   if page.search.placeholder then page.search.placeholder:SetShown(page.search:GetText() == "") end
@@ -649,7 +675,7 @@ local function refreshProfessions()
   page.browse:SetShown(selected == nil)
   page.detail:SetShown(selected ~= nil)
   if selected then
-    local crafters = Virtuous.GetProfessionCrafters and Virtuous:GetProfessionCrafters(selected) or selected.crafters or {}
+    local crafters = Virtuous.GetProfessionCrafters and Virtuous:GetProfessionCrafters(selected, nil, true) or selected.crafters or {}
     local capacity = page.detail.visibleRows or #page.detail.rows
     local pageSize = math.max(1, capacity)
     local pages = math.max(1, math.ceil(#crafters / pageSize))
@@ -672,7 +698,7 @@ local function refreshProfessions()
   end
 
   local filters = page.filters
-  local options = Virtuous.GetProfessionFilterOptions and Virtuous:GetProfessionFilterOptions() or {}
+  local options = Virtuous.GetProfessionFilterOptions and Virtuous:GetProfessionFilterOptions(true) or {}
   for key, control in pairs(page.filterControls) do
     local values = options[control.optionsKey] or {}
     local chosen
@@ -691,8 +717,9 @@ local function refreshProfessions()
   page.pageText:SetText(string.format("%d / %d", page.resultPage + 1, pages))
   page.previous:SetEnabled(page.resultPage > 0)
   page.next:SetEnabled(page.resultPage + 1 < pages)
-  page.summary:SetText(string.format("%d craft%s", #results, #results == 1 and "" or "s"))
-  if page.empty then page.empty:SetShown(#results == 0) end
+  local loading = Virtuous.IsProfessionCatalogueLoading and Virtuous:IsProfessionCatalogueLoading()
+  page.summary:SetText(loading and "Loading crafts..." or string.format("%d craft%s", #results, #results == 1 and "" or "s"))
+  if page.empty then page.empty:SetShown(#results == 0 and not loading) end
   for index, row in ipairs(page.rows) do
     local recipe = index <= capacity and results[page.resultPage * pageSize + index] or nil
     row.entry = recipe
@@ -801,7 +828,8 @@ local function createProfessionPage(page)
   local creditText = professionText(page.credit, "Data from ForeverDB.net", "GameFontNormalSmall")
   creditText:SetAllPoints(page.credit)
   page.credit:SetScript("OnClick", function()
-    local url = (VirtuousAddonDB.professionCatalogue or {}).sourceUrl or "https://foreverdb.net"
+    local catalogue = VirtuousAddonDB.professionCatalogue or (Virtuous.GetBundledProfessionCatalogue and Virtuous:GetBundledProfessionCatalogue()) or {}
+    local url = catalogue.sourceUrl or "https://foreverdb.net"
     StaticPopupDialogs.VIRTUOUS_PROFESSION_SOURCE = {
       text = "Data from ForeverDB.net\nSelect and copy the source link:", button1 = OKAY or "Okay", hasEditBox = true,
       OnShow = function(dialog)
@@ -825,7 +853,7 @@ local function createProfessionPage(page)
   page.search.placeholder = professionText(page.search, "Search crafts or crafters...", "GameFontDisableSmall")
   page.search.placeholder:SetPoint("LEFT", 8, 0)
   page.search.placeholder:SetPoint("RIGHT", -8, 0)
-  page.filters = { professionId = "all", category = "all", armorType = "all", slot = "all", availability = "all", sort = "name" }
+  page.filters = { professionId = "all", category = "all", armorType = "all", slot = "all", availability = "all", sort = "name", background = true }
   page.filterControls = {}
   local function filter(key, optionsKey, emptyLabel)
     local control = CreateFrame("Button", nil, browse, "BackdropTemplate")
@@ -843,7 +871,7 @@ local function createProfessionPage(page)
     control:SetScript("OnClick", function()
       if not MenuUtil or not MenuUtil.CreateContextMenu then return end
       MenuUtil.CreateContextMenu(control, function(_, rootDescription)
-        local options = Virtuous.GetProfessionFilterOptions and Virtuous:GetProfessionFilterOptions() or {}
+        local options = Virtuous.GetProfessionFilterOptions and Virtuous:GetProfessionFilterOptions(true) or {}
         for _, entry in ipairs(options[optionsKey] or {}) do
           local value = entry.value
           rootDescription:CreateRadio(entry.label, function() return page.filters[key] == value end, function()
@@ -998,6 +1026,11 @@ local function createProfessionPage(page)
   layoutProfessionPage(page)
 end
 
+local professionRefreshAt
+function Virtuous:ProfessionSharingRefreshNeeded()
+  if window and GetTime then professionRefreshAt = professionRefreshAt or (GetTime() + 3) end
+end
+
 function Virtuous:Refresh()
   if not window then return end
   if self.IsGuildMember and not self:IsGuildMember() then
@@ -1015,6 +1048,7 @@ function Virtuous:Refresh()
   refreshTicketDetail()
   refreshRaids()
   refreshProfessions()
+  if activePage == "professions" then professionRefreshAt = nil end
   refreshOfficer()
 end
 
@@ -1156,6 +1190,12 @@ function Virtuous:CreateWindow()
     self.elapsed = 0
     local shown = memberDetailShown()
     if shown ~= self.lastShown then self.lastShown = shown; refreshSideTabVisibility() end
+    if professionRefreshAt and GetTime() >= professionRefreshAt and activePage == "professions"
+      and window:IsShown() and (not window.IsVisible or window:IsVisible()) then
+      professionRefreshAt = nil
+      if Virtuous.ProfessionStatus then window.status:SetText(Virtuous:ProfessionStatus()) end
+      refreshProfessions()
+    end
   end)
   window.nativeTabAnchor = lastBlizzardTab(guildFrame)
   anchorTabs(guildFrame)
@@ -1174,18 +1214,18 @@ function Virtuous:CreateWindow()
     hooksecurefunc(guildFrame, "UpdateCommunitiesTabs", refreshCommunitiesTabs)
   end
 
-  local brand = label(window, "VIRTUOUS COMPANION", 16, -11, "GameFontNormalSmall")
-  brand:SetTextColor(unpack(COLORS.gold))
   window.memberNavigation = CreateFrame("Frame", nil, window)
-  window.memberNavigation:SetPoint("TOPLEFT", 16, -28)
-  window.memberNavigation:SetPoint("TOPRIGHT", -16, -28)
+  -- Keep inherited Companion visibility, but place the controls in the grey
+  -- guild header above the content host. Child frames are not clipped here.
+  window.memberNavigation:SetPoint("TOPLEFT", companionHost, "TOPLEFT", 16, 31)
+  window.memberNavigation:SetPoint("TOPRIGHT", companionHost, "TOPRIGHT", -16, 31)
   window.memberNavigation:SetHeight(24)
   window.memberButtons = {}
   for index, entry in ipairs({ { "tickets", "Tickets", 84 }, { "raids", "Raid signups", 116 }, { "professions", "Professions", 108 } }) do
     local name = entry[1]
-    local control = button(window.memberNavigation, entry[2], entry[3], function() showPage(name) end)
+    local control = navigationButton(window.memberNavigation, entry[2], entry[3], function() showPage(name) end)
     if index == 1 then control:SetPoint("LEFT", 0, 0)
-    else control:SetPoint("LEFT", window.memberButtons[index == 2 and "tickets" or "raids"], "RIGHT", 8, 0) end
+    else control:SetPoint("LEFT", window.memberButtons[index == 2 and "tickets" or "raids"], "RIGHT", 12, 0) end
     window.memberButtons[name] = control
   end
   window.status = window:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
@@ -1195,7 +1235,7 @@ function Virtuous:CreateWindow()
   window.pages = {}
   for _, name in ipairs({ "tickets", "raids", "professions", "officer" }) do
     local page = CreateFrame("Frame", nil, window)
-    page:SetPoint("TOPLEFT", 0, name == "officer" and -22 or -57)
+    page:SetPoint("TOPLEFT", 0, -3)
     page:SetPoint("BOTTOMRIGHT", 0, 23)
     page:SetFrameLevel(205)
     window.pages[name] = page

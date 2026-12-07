@@ -1,5 +1,16 @@
 # Profession sharing
 
+`RecipeCatalogue.lua` contains the pinned public ForeverDB catalogue, with
+precomputed search and sort fields. It contains no character or crafter data.
+The browser and native recipe detection can use it immediately without desktop
+credentials or a peer download. Newer desktop metadata can override individual
+fields; current character knowledge remains a separate dated dataset.
+
+Updated clients prepare the same seed record fingerprints, so common catalogue
+rows require no recipe payload transfer. Older clients can still request those
+records through the existing P1 protocol. The older seed supplies positive native
+spell candidates only and cannot establish missing or unlearned recipes.
+
 `ProfessionSharingData.lua` owns a separate `professionShared` SavedVariables
 cache. `ProfessionSharing.lua` synchronizes it through `VIRTUOUS_P1`. The private
 desktop inbox, outbox, account characters and uploadable `professionScans` remain
@@ -10,8 +21,10 @@ separate.
 Each character/profession dataset has a stable key, original metadata date, a
 complete-scan watermark and dated recipe observations. Its advertised revision
 is the latest observation date, rather than the date another client received it.
-The key uses the character's normalized guild name and realm, with unique live
-guild aliases joining Forever's first-name and full roleplay-name forms.
+The key uses the character's normalized guild name and realm. Verified native
+guild-roster GUIDs resolve cached short names to full roleplay names; unique
+live guild aliases remain the fallback when the native GUID is unavailable.
+Cached GUID claims that disagree with a member's known native GUID are omitted.
 
 - A newer complete scan establishes all known recipes for that character and
   profession. Recipes absent from it are no longer claimed.
@@ -77,6 +90,23 @@ The combined encoded peer cache is capped at 8 MiB and 200,000 observations.
 Record preparation and acceptance are cooperative; UI refreshes are coalesced.
 Persistent deletion watermarks are retained instead of evicting them as ordinary
 old recipe positives.
+
+Recipe detection reads the sanitized metadata map directly, without rebuilding
+the display directory. Background native queries cache both true and false
+results until native spell/skill events invalidate them. Preparation, display
+projection, transport indexing and browser indexing yield between small work
+units and check a one-millisecond cooperative work budget. Hidden guild panels
+do not render the catalogue. Large sorts use yielding merge sorts.
+The display projection has its own timer and can load cached recipes without
+an active sharing session. All twelve profession filters remain available
+while it loads; the UI marks the catalogue as loading until its display and
+search indexes are complete.
+
+An in-progress index finishes its captured snapshot even when newer records
+arrive; the next index includes the pending changes. Simultaneous peer offers
+use a deterministic initiator, and canonical discovery accompanies legacy
+discovery. Bounded `professionSyncStatus` fields retain the latest send/receive
+and rejection counters for troubleshooting; they produce no background chat.
 
 ## Verification
 

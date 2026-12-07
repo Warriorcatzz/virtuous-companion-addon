@@ -133,7 +133,8 @@ local layoutProfessionPage = upvalue(createProfessionPage, "layoutProfessionPage
 local refreshProfessions = upvalue(Virtuous.Refresh, "refreshProfessions")
 local page = region("Frame")
 page.rootRect = { 0, 0, 608, 253 }
-upvalue(refreshProfessions, "window", { pages = { professions = page } })
+upvalue(refreshProfessions, "window", { pages = { professions = page },
+  IsShown = function() return true end, IsVisible = function() return true end })
 
 local recipes, providers = {}, {}
 for index = 1, 23 do providers[index] = { characterName = "Crafter " .. index, discordName = "Discord|Name " .. index, rank = 300, maxRank = 300 } end

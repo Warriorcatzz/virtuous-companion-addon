@@ -2,7 +2,28 @@ local _, Virtuous = ...
 local MAX_RECIPES, MAX_CHARACTERS, MAX_PROFESSIONS = 2000, 100, 20
 local open, scanning, initialized, generation, loginReady = false, false, false, 0, false
 local status = "Waiting for your character's learned recipes to load."
-local lastCode, scheduleScan, recipePullPending
+local lastCode, scheduleScan, recipePullPending, recipePullActive, recipePullAgain
+local snapshotRevision, completedBackgroundPull = 0, false
+local spellEpoch, spellCacheEpoch, spellCache, activeBackgroundPull = 0, nil, {}, nil
+-- Receiving metadata must not repeatedly query every already checked spell.
+-- Only native spell/skill events (or an explicit refresh) invalidate results.
+local function spellCacheFor(who, build)
+  local identity = table.concat({ who.guid or "", build or "", tostring(spellEpoch) }, ":")
+  if spellCacheEpoch ~= identity then spellCacheEpoch, spellCache = identity, {} end
+  return spellCache
+end
+local function workBudget(background, operationLimit)
+  operationLimit = operationLimit or 128
+  local units, queries, started = 0, 0, debugprofilestop and debugprofilestop() or nil
+  return function(query)
+    if not background or not (C_Timer and C_Timer.After) then return end
+    units, queries = units + 1, queries + (query and 1 or 0)
+    if units >= operationLimit or queries >= 32 or (started and debugprofilestop() - started >= 1) then
+      coroutine.yield()
+      units, queries, started = 0, 0, debugprofilestop and debugprofilestop() or nil
+    end
+  end
+end
 
 local function setStatus(code, message, details)
   status, lastCode = message, code
@@ -38,9 +59,12 @@ local function windowOpen()
   return open
 end
 local function count(values) local n = 0; for _ in pairs(values) do n = n + 1 end; return n end
-local function fingerprint(value)
+local function fingerprint(value, checkpoint)
   local a, b = 1, 0
-  for index = 1, #value do a = (a + value:byte(index)) % 65521; b = (b + a) % 65521 end
+  for index = 1, #value do
+    if checkpoint and index % 128 == 0 then checkpoint() end
+    a = (a + value:byte(index)) % 65521; b = (b + a) % 65521
+  end
   return string.format("%08x%08x", b * 65536 + a, #value)
 end
 local function scanBuild()
@@ -48,16 +72,16 @@ local function scanBuild()
   local version, build = GetBuildInfo()
   return version and build and tostring(version) .. "." .. tostring(build) or nil
 end
-local function sameNativeKnowledge(previous, who, profession, recipes, removed)
+local function sameNativeKnowledge(previous, who, profession, recipes, removed, checkpoint)
   if not previous or previous.complete ~= true or previous.removed ~= (removed or nil) or not previous.character or not previous.profession or type(previous.recipes) ~= "table" then return false end
   if previous.build ~= scanBuild() or previous.character.guid ~= who.guid or previous.character.name ~= who.name or previous.character.realm ~= who.realm
     or previous.profession.id ~= profession.id or previous.profession.rank ~= profession.rank or previous.profession.maxRank ~= profession.maxRank or #previous.recipes ~= #recipes then return false end
   local known = {}
-  for _, recipe in ipairs(previous.recipes) do known[recipe.id] = true end
-  for _, recipe in ipairs(recipes) do if not known[recipe.id] then return false end; known[recipe.id] = nil end
+  for _, recipe in ipairs(previous.recipes) do if checkpoint then checkpoint() end; known[recipe.id] = true end
+  for _, recipe in ipairs(recipes) do if checkpoint then checkpoint() end; if not known[recipe.id] then return false end; known[recipe.id] = nil end
   return next(known) == nil
 end
-local function storeSnapshot(profession, recipes, removed, coverage)
+local function storeSnapshot(profession, recipes, removed, coverage, checkpoint)
   local who = character()
   if not who.guid or not who.name then return false end
   -- Positive observations learned from peer candidates stay separate from
@@ -75,15 +99,16 @@ local function storeSnapshot(profession, recipes, removed, coverage)
   local newerOther = (tonumber(other and other.scannedAt) or 0) > (tonumber(mine[id] and mine[id].scannedAt) or 0)
   if positiveOnly then content[#content + 1] = "positive:" .. tostring(native and (native.scanId or native.scannedAt) or "") end
   for _, recipe in ipairs(recipes) do
+    if checkpoint then checkpoint() end
     content[#content + 1] = table.concat({ tostring(recipe.id), recipe.name, tostring(recipe.itemId or ""), recipe.itemName or "" }, "\031")
   end
-  local knowledgeHash = fingerprint(table.concat(content, "\030"))
+  local knowledgeHash = fingerprint(table.concat(content, "\030"), checkpoint)
   -- An unchanged spell query need not downgrade a previously complete native
   -- scan or churn its upload identity. Changes remain explicitly partial.
-  if coverage and not newerOther and sameNativeKnowledge(mine[id], who, profession, recipes, removed) then return true end
+  if coverage and not newerOther and sameNativeKnowledge(mine[id], who, profession, recipes, removed, checkpoint) then return true end
   content[#content + 1] = coverage and ("catalogue:" .. coverage.version) or "complete"
-  if coverage then for _, recipeId in ipairs(coverage.checkedRecipeIds) do content[#content + 1] = tostring(recipeId) end end
-  local hash = fingerprint(table.concat(content, "\030"))
+  if coverage then for _, recipeId in ipairs(coverage.checkedRecipeIds) do if checkpoint then checkpoint() end; content[#content + 1] = tostring(recipeId) end end
+  local hash = fingerprint(table.concat(content, "\030"), checkpoint)
   if mine[id] and mine[id].fingerprint == hash and not newerOther then return true end
   -- Several recipe/unlearn events can share one wall-clock second. Preserve
   -- their order, including relearning an identical earlier recipe set.
@@ -93,6 +118,7 @@ local function storeSnapshot(profession, recipes, removed, coverage)
     checkedRecipes = coverage and coverage.checkedRecipes or nil,
     character = who, profession = profession, recipes = recipes, fingerprint = hash, knowledgeFingerprint = knowledgeHash }
   scans[who.guid] = mine
+  snapshotRevision = snapshotRevision + 1
   if Virtuous.ProfessionSharingChanged then Virtuous:ProfessionSharingChanged() end
   return true
 end
@@ -240,7 +266,7 @@ end
 -- Candidate lists supply spell IDs, never another character's knowledge.
 -- A complete local catalogue can cover false queries after readiness is
 -- established. Shared candidates can establish only actual true queries.
-function Virtuous:PullKnownProfessionRecipes()
+function Virtuous:PullKnownProfessionRecipes(background)
   if not VirtuousAddonDB then return false, status end
   self:InitializeProfessions()
   if self.IsGuildMember and not self:IsGuildMember() then return setStatus("not_member", "Only Virtuous guild characters can record professions.") end
@@ -257,7 +283,10 @@ function Virtuous:PullKnownProfessionRecipes()
   local completeCatalogue = scoped and type(metadata) == "table" and type(metadata.version) == "string" and #metadata.version <= 100 and metadata.version:match("^[%w%.%_:%-]+$")
     and metadata.coverage == "client-records" and type(metadata.recipeCount) == "number" and metadata.recipeCount >= 1 and metadata.recipeCount <= 20000 and metadata.recipeCount % 1 == 0
     and currentBuild ~= nil and metadata.build == currentBuild and type(directory) == "table"
-  local shared = self.VisibleProfessionDirectory and self:VisibleProfessionDirectory() or nil
+  -- Native detection needs candidate IDs, not the expensive UI/crafter view.
+  local shared
+  if self.GetSharedProfessionRecipeCandidates then shared = self:GetSharedProfessionRecipeCandidates()
+  elseif self.VisibleProfessionDirectory then shared = self:VisibleProfessionDirectory() end
   if self.HasProfessionDirectory and not self:HasProfessionDirectory() then shared, completeCatalogue = nil, false end
   -- Cached recipe IDs remain useful after a client patch: only actual native
   -- true results are recorded. Old build metadata never licenses deletion.
@@ -267,7 +296,9 @@ function Virtuous:PullKnownProfessionRecipes()
   end
   local professions, fresh = self:CaptureProfessionList()
   if not fresh or not professions or #professions == 0 then return setStatus("spells_not_ready", "Waiting for your learned professions to load.") end
-  local ok, saved = pcall(function()
+  local checkpoint = workBudget(background)
+  local cachedSpells = spellCacheFor(character(), currentBuild)
+  local function run()
     local owned, candidates, covered, sentinels, distinct, total = {}, {}, {}, {}, {}, 0
     for _, profession in ipairs(professions) do
       if type(profession.rank) ~= "number" or profession.rank <= 0 or profession.rank > profession.maxRank then
@@ -291,7 +322,8 @@ function Virtuous:PullKnownProfessionRecipes()
       return { id = recipe.id, name = recipe.name, itemId = recipe.itemId, itemName = recipe.itemName }
     end
     local function addCandidates(rows, authoritative)
-      for _, recipe in ipairs(rows or {}) do
+      for _, recipe in pairs(rows or {}) do
+        checkpoint()
         if type(recipe.id) ~= "number" or recipe.id <= 0 or recipe.id % 1 ~= 0 or not recipe.profession or type(recipe.profession.id) ~= "number" or text(recipe.name) == "" then
           if authoritative then return false end
         else
@@ -319,6 +351,7 @@ function Virtuous:PullKnownProfessionRecipes()
         if scan.character and scan.character.guid == who.guid then
           for _, recipes in ipairs({ scan.checkedRecipes or {}, scan.recipes or {} }) do
             for _, recipe in ipairs(recipes) do
+              checkpoint()
               if type(recipe.id) == "number" and recipe.id > 0 and text(recipe.name) ~= "" then
                 if not rows[recipe.id] then rows[recipe.id] = minimal(recipe) end
                 if completeCatalogue then covered[profession.id][recipe.id] = true end
@@ -329,18 +362,28 @@ function Virtuous:PullKnownProfessionRecipes()
       end
       if next(rows) then
         local ids, checked, recipes, checkedRecipes, queried = {}, {}, {}, {}, true
-        for id in pairs(rows) do ids[#ids + 1] = id end
+        for id in pairs(rows) do checkpoint(); ids[#ids + 1] = id end
         table.sort(ids)
         if #ids > 4000 then return setStatus("too_large", "This profession exceeds the automatic scan limit; existing recipes are kept.") end
         local knowledge = {}
         for _, id in ipairs(ids) do
-          local queryReady, learned = pcall(api.IsSpellKnown, id, bank)
+          checkpoint()
+          local queryReady, learned = true, nil
+          if background then learned = cachedSpells[id] end
+          if type(learned) ~= "boolean" then
+            checkpoint(true)
+            queryReady, learned = pcall(api.IsSpellKnown, id, bank)
+            cachedSpells[id] = queryReady and type(learned) == "boolean" and learned or nil
+            -- Preserve cached false separately: it is a valid native result.
+            if queryReady and learned == false then cachedSpells[id] = false end
+          end
           if not queryReady or type(learned) ~= "boolean" then queried, waiting = false, true
           elseif learned then knowledge[id], recipes[#recipes + 1] = true, rows[id] end
         end
         if #recipes > MAX_RECIPES then return setStatus("too_large", "This profession exceeds the automatic scan limit; existing recipes are kept.") end
         local authoritative = completeCatalogue and sentinels[profession.id] and queried
         for _, id in ipairs(ids) do
+          checkpoint()
           if knowledge[id] or (authoritative and covered[profession.id][id]) then checked[#checked + 1], checkedRecipes[#checkedRecipes + 1] = id, rows[id] end
         end
         if authoritative or #recipes > 0 then
@@ -351,15 +394,21 @@ function Virtuous:PullKnownProfessionRecipes()
       end
     end
     if #staged == 0 then return setStatus(waiting and "spells_not_ready" or "catalogue_pending", "Waiting for learned guild recipe information; existing recipes are kept.") end
-    for _, entry in ipairs(staged) do if not storeSnapshot(entry.profession, entry.recipes, false, entry.coverage) then return false end end
+    for _, entry in ipairs(staged) do if not storeSnapshot(entry.profession, entry.recipes, false, entry.coverage, checkpoint) then return false end end
     setStatus("spell_success", string.format("Pulled %d learned recipes across %d professions.", totalKnown, #staged), { recipeCount = totalKnown, professionCount = #staged, catalogueVersion = completeCatalogue and metadata.version or nil })
     return true
-  end)
+  end
+  -- Lua 5.1 cannot yield through pcall. A background coroutine is protected by
+  -- its resume boundary; direct calls retain their synchronous pcall guard.
+  if background then return run(), status end
+  local ok, saved = pcall(run)
   if not ok then return setStatus("spells_not_ready", "Recipe spell information is not ready; existing recipes are kept.") end
   return saved, status
 end
 
 function Virtuous:RefreshProfessionRecipes()
+  -- An explicit refresh supersedes a partly completed background observation.
+  generation, spellEpoch = generation + 1, spellEpoch + 1
   if windowOpen() then
     local saved, reason = self:ScanProfessions()
     if saved then return saved, reason end
@@ -403,7 +452,7 @@ local function providerLess(left, right)
   return providerKey(left) < providerKey(right)
 end
 local emptyCatalogue = { rows = {}, indexed = {}, values = { professions = {}, categories = {}, armorTypes = {}, slots = {} } }
-local cachedCatalogue
+local cachedCatalogue, pendingCatalogue
 local function nameLess(left, right)
   if left._sortName ~= right._sortName then return left._sortName < right._sortName end
   return left._key < right._key
@@ -444,9 +493,7 @@ local function localRecipes(self)
     if (scan.complete == true or partial) and scan.character and scan.character.guid == who.guid and scan.profession and tostring(scan.profession.id) == tostring(id)
       and type(scan.recipes) == "table" and #scan.recipes <= MAX_RECIPES and (scan.removed or known[tostring(id)]) then
       local profession = known[tostring(id)] or scan.profession
-      local checked = {}
-      if partial then for _, recipeId in ipairs(scan.checkedRecipeIds) do checked[tostring(recipeId)] = true end end
-      scans[#scans + 1] = { scan = scan, profession = profession, checked = checked, positive = positive }
+      scans[#scans + 1] = { scan = scan, profession = profession, checkedIds = partial and scan.checkedRecipeIds or {}, positive = positive }
       signature[#signature + 1] = table.concat({ positive and "positive" or "native", tostring(id), tostring(scan.scanId or scan.fingerprint or scan.scannedAt or ""), tostring(scan.removed or false), tostring(profession.rank), tostring(profession.maxRank) }, ":")
     end
   end
@@ -466,17 +513,124 @@ local function localRecipes(self)
     discordName = discordName, characterId = registered and (registered.id or registered.characterId),
   }
 end
-local function catalogue(self)
-  -- Authorization is checked before looking at a warmed cache. The bridge
-  -- replaces the authoritative directory table instead of mutating its rows.
-  if self.IsGuildMember and not self:IsGuildMember() then return emptyCatalogue end
-  if self.HasProfessionDirectory and not self:HasProfessionDirectory() then return emptyCatalogue end
-  local directory = self.VisibleProfessionDirectory and self:VisibleProfessionDirectory() or (VirtuousAddonDB and VirtuousAddonDB.professionDirectory)
-  if type(directory) ~= "table" then return emptyCatalogue end
-  local own = localRecipes(self)
-  if cachedCatalogue and cachedCatalogue.source == directory and cachedCatalogue.localSignature == own.signature then return cachedCatalogue end
+-- Bottom-up mergesort can yield between comparisons; table.sort cannot.
+local function budgetSort(rows, less, background, checkpoint)
+  if not background then table.sort(rows, less); return end
+  local size, width, scratch = #rows, 1, {}
+  while width < size do
+    for start = 1, size, width * 2 do
+      local left, middle = start, math.min(start + width, size + 1)
+      local right, finish = middle, math.min(start + width * 2 - 1, size)
+      for target = start, finish do
+        checkpoint()
+        if left < middle and (right > finish or not less(rows[right], rows[left])) then scratch[target], left = rows[left], left + 1
+        else scratch[target], right = rows[right], right + 1 end
+      end
+    end
+    for index = 1, size do checkpoint(); rows[index] = scratch[index] end
+    width = width * 2
+  end
+end
+local browserFields = { "name", "itemName", "itemId", "category", "armorType", "slot", "requiredSkill", "description", "itemClassId", "itemSubclassId", "inventoryType", "quality" }
+local function bundledBrowser(self)
+  local bundle = self.GetBundledProfessionCatalogue and self:GetBundledProfessionCatalogue()
+  local browser = bundle and bundle.browser
+  if type(browser) == "table" and type(browser.rows) == "table" and type(browser.indexed) == "table" and type(browser.values) == "table" then return bundle, browser end
+end
+-- Most updates change only a few crafters. Reuse the shipped, pre-indexed and
+-- name-sorted recipe rows, and allocate overlays only for rows with providers.
+local function overlayBundledCatalogue(self, directory, own, background, scope, browser)
+  local checkpoint, overlays = workBudget(background, 512), {}
+  local function mutable(id)
+    if overlays[id] then return overlays[id] end
+    local source = browser.indexed[id]
+    if not source then return nil end
+    local row = {}
+    for field, value in pairs(source) do if field ~= "crafters" then row[field] = value end end
+    row.crafters = {}
+    overlays[id] = row
+    return row
+  end
+  local providers = {}
+  for _, source in ipairs(directory) do
+    checkpoint()
+    local id = source._key or key(source)
+    local base = browser.indexed[id]
+    if not base then return nil end
+    if source ~= base then
+      if not source.profession or source.profession.name ~= base.profession.name then return nil end
+      for _, field in ipairs(browserFields) do
+        -- Empty optional strings and nil have the same browser behavior.
+        local left, right = source[field], base[field]
+        if left == "" then left = nil end
+        if right == "" then right = nil end
+        if left ~= right then return nil end
+      end
+    end
+    if #(source.crafters or {}) > 0 then
+      local row = mutable(id)
+      local seen = providers[id] or {}; providers[id] = seen
+      for _, crafter in ipairs(source.crafters) do
+        checkpoint()
+        local identity = providerKey(crafter)
+        if not seen[identity] then seen[identity] = true; row.crafters[#row.crafters + 1] = crafter end
+      end
+    end
+  end
+  for _, entry in ipairs(own.scans) do
+    local scan, profession, checked = entry.scan, entry.profession, {}
+    for _, id in ipairs(entry.checkedIds) do checkpoint(); checked[tostring(id)] = true end
+    for _, row in pairs(overlays) do
+      checkpoint()
+      if tostring(row.profession.id) == tostring(profession.id) then
+        local retained = {}
+        for _, crafter in ipairs(row.crafters) do
+          checkpoint()
+          local current = (own.characterId and tostring(crafter.characterId or crafter.character_id) == tostring(own.characterId))
+            or crafter.characterGuid == own.character.guid or normalizedName(crafter.characterName) == normalizedName(own.name)
+            or (normalizedName(crafter.characterName) == normalizedName(own.character.name) and text(crafter.realm) == own.character.realm)
+          if not current or (scan.complete ~= true and not checked[tostring(row.id)]) then retained[#retained + 1] = crafter end
+        end
+        row.crafters = retained
+      end
+    end
+    if not scan.removed then
+      local seen = {}
+      for _, learned in ipairs(scan.recipes) do
+        checkpoint()
+        local id = tostring(profession.id) .. ":" .. tostring(learned.id)
+        if learned.id and text(learned.name) ~= "" and not seen[id] then
+          seen[id] = true
+          local row = mutable(id)
+          if not row then return nil end
+          row.crafters[#row.crafters + 1] = {
+            characterId = own.characterId, characterGuid = own.character.guid, characterName = own.name, realm = own.character.realm,
+            discordName = own.discordName, rank = profession.rank, maxRank = profession.maxRank, scannedAt = scan.scannedAt, isCurrentCharacter = true,
+          }
+        end
+      end
+    end
+  end
+  for id, row in pairs(overlays) do
+    checkpoint()
+    budgetSort(row.crafters, providerLess, background, checkpoint)
+    local search = { browser.indexed[id]._search }
+    for _, crafter in ipairs(row.crafters) do checkpoint(); search[#search + 1] = crafter.characterName or ""; search[#search + 1] = crafter.discordName or "" end
+    row._search = table.concat(search, " "):lower()
+  end
+  return { source = directory, localSignature = own.signature, rows = browser.rows, indexed = setmetatable(overlays, { __index = browser.indexed }),
+    overlays = overlays, values = browser.values, scope = scope }
+end
+local function buildCatalogue(self, directory, own, background, scope)
+  local _, browser = bundledBrowser(self)
+  if browser then
+    local overlay = overlayBundledCatalogue(self, directory, own, background, scope, browser)
+    if overlay then return overlay end
+  end
+  local checkpoint = workBudget(background, 512)
   local result, indexed, providers = {}, {}, {}
   for _, source in ipairs(directory) do
+    checkpoint()
     if source.id and source.profession and source.profession.id and text(source.name) ~= "" then
       local id = key(source)
       local recipe = indexed[id]
@@ -490,6 +644,7 @@ local function catalogue(self)
         if recipe.category == "other" and categoryLabels[source.category] then recipe.category = source.category end
       end
       for _, crafter in ipairs(source.crafters or {}) do
+        checkpoint()
         local provider = providerKey(crafter)
         if not providers[id][provider] then providers[id][provider] = true; recipe.crafters[#recipe.crafters + 1] = crafter end
       end
@@ -499,15 +654,18 @@ local function catalogue(self)
   -- Replace only this character's providers in that profession; never mutate
   -- the downloaded directory or borrow another saved character's knowledge.
   for _, entry in ipairs(own.scans) do
-    local scan, profession = entry.scan, entry.profession
+    local scan, profession, checked = entry.scan, entry.profession, {}
+    for _, id in ipairs(entry.checkedIds) do checkpoint(); checked[tostring(id)] = true end
     for _, recipe in ipairs(result) do
+      checkpoint()
       if tostring(recipe.profession.id) == tostring(profession.id) then
         local retained = {}
         for _, crafter in ipairs(recipe.crafters) do
+          checkpoint()
           local current = (own.characterId and tostring(crafter.characterId or crafter.character_id) == tostring(own.characterId))
             or crafter.characterGuid == own.character.guid or normalizedName(crafter.characterName) == normalizedName(own.name)
             or (normalizedName(crafter.characterName) == normalizedName(own.character.name) and text(crafter.realm) == own.character.realm)
-          if not current or (scan.complete ~= true and not entry.checked[tostring(recipe.id)]) then retained[#retained + 1] = crafter end
+          if not current or (scan.complete ~= true and not checked[tostring(recipe.id)]) then retained[#retained + 1] = crafter end
         end
         recipe.crafters = retained
       end
@@ -515,6 +673,7 @@ local function catalogue(self)
     if not scan.removed then
       local seen = {}
       for _, learned in ipairs(scan.recipes) do
+        checkpoint()
         local id = tostring(profession.id) .. ":" .. tostring(learned.id)
         if learned.id and text(learned.name) ~= "" and not seen[id] then
           seen[id] = true
@@ -533,7 +692,8 @@ local function catalogue(self)
   end
   local values = { professions = {}, categories = {}, armorTypes = {}, slots = {} }
   for _, recipe in ipairs(result) do
-    table.sort(recipe.crafters, providerLess)
+    checkpoint()
+    budgetSort(recipe.crafters, providerLess, background, checkpoint)
     recipe._key = key(recipe)
     recipe._sortName = text(recipe.itemName ~= "" and recipe.itemName or recipe.name):lower()
     recipe._sortProfession = text(recipe.profession.name):lower()
@@ -543,16 +703,66 @@ local function catalogue(self)
     recipe._slot = text(recipe.slot):lower()
     recipe._skill = tonumber(recipe.requiredSkill) or math.huge
     local search = { recipe.name or "", recipe.itemName or "", tostring(recipe.id), tostring(recipe.itemId or ""), recipe.profession.name or "", recipe.category, categoryLabels[recipe.category] or "", recipe.armorType or "", recipe.slot or "", recipe.description or "" }
-    for _, crafter in ipairs(recipe.crafters) do search[#search + 1] = crafter.characterName or ""; search[#search + 1] = crafter.discordName or "" end
+    for _, crafter in ipairs(recipe.crafters) do checkpoint(); search[#search + 1] = crafter.characterName or ""; search[#search + 1] = crafter.discordName or "" end
     recipe._search = table.concat(search, " "):lower()
     values.professions[tostring(recipe.profession.id)] = recipe.profession.name or tostring(recipe.profession.id)
     values.categories[recipe.category] = categoryLabels[recipe.category] or recipe.category
     if recipe._armorType ~= "" then values.armorTypes[recipe.armorType] = recipe.armorType end
     if recipe._slot ~= "" then values.slots[recipe.slot] = recipe.slot end
   end
-  table.sort(result, nameLess)
-  cachedCatalogue = { source = directory, localSignature = own.signature, rows = result, indexed = indexed, values = values }
-  return cachedCatalogue
+  budgetSort(result, nameLess, background, checkpoint)
+  return { source = directory, localSignature = own.signature, rows = result, indexed = indexed, values = values, scope = scope }
+end
+local function catalogueScope(self)
+  return table.concat({ tostring(UnitGUID("player") or ""), tostring(scanBuild() or ""),
+    tostring(self.GuildScope and self:GuildScope() or ""), tostring(self.ProfessionSharingWireScope and self:ProfessionSharingWireScope() or "") }, ":")
+end
+local function catalogue(self, background)
+  -- Authorization is checked before looking at a warmed cache. A previous
+  -- completed projection may be displayed only within the same guild scope.
+  if self.IsGuildMember and not self:IsGuildMember() then pendingCatalogue = nil; return emptyCatalogue end
+  if self.HasProfessionDirectory and not self:HasProfessionDirectory() then pendingCatalogue = nil; return emptyCatalogue end
+  local scope = catalogueScope(self)
+  if cachedCatalogue and cachedCatalogue.scope ~= scope then cachedCatalogue = nil end
+  if pendingCatalogue and pendingCatalogue.scope ~= scope then pendingCatalogue = nil end
+  local bundle, browser = bundledBrowser(self)
+  local directory = self.VisibleProfessionDirectory and self:VisibleProfessionDirectory(background) or (VirtuousAddonDB and VirtuousAddonDB.professionDirectory) or (bundle and bundle.recipes)
+  if type(directory) ~= "table" then return emptyCatalogue end
+  local own = localRecipes(self)
+  if not cachedCatalogue and browser then
+    -- Public metadata is ready at file load; no copy, indexing, search-string
+    -- preparation or sorting belongs in the first visible frame.
+    cachedCatalogue = { source = bundle.recipes, localSignature = #own.scans == 0 and own.signature or false,
+      rows = browser.rows, indexed = browser.indexed, values = browser.values, scope = scope }
+  end
+  if cachedCatalogue and cachedCatalogue.source == directory and cachedCatalogue.localSignature == own.signature then return cachedCatalogue end
+  if not background or not (C_Timer and C_Timer.After) then
+    pendingCatalogue = nil
+    cachedCatalogue = buildCatalogue(self, directory, own, false, scope)
+    return cachedCatalogue
+  end
+  -- Finish one immutable view before preparing the latest one. Continuously
+  -- arriving guild records must not cancel every build before it can finish.
+  if pendingCatalogue then return cachedCatalogue or emptyCatalogue end
+  local current = { scope = scope }
+  pendingCatalogue = current
+  local task = coroutine.create(function() return buildCatalogue(self, directory, own, true, scope) end)
+  local function step()
+    if pendingCatalogue ~= current then return end
+    if (self.IsGuildMember and not self:IsGuildMember()) or (self.HasProfessionDirectory and not self:HasProfessionDirectory()) or catalogueScope(self) ~= scope then
+      pendingCatalogue, cachedCatalogue = nil, nil
+      return
+    end
+    if InCombatLockdown and InCombatLockdown() then C_Timer.After(1, step); return end
+    local ok, result = coroutine.resume(task)
+    if not ok then pendingCatalogue = nil; return end
+    if coroutine.status(task) == "dead" then
+      pendingCatalogue, cachedCatalogue = nil, result
+      if self.Refresh then self:Refresh() end
+    else C_Timer.After(0.01, step) end
+  end
+  C_Timer.After(0, step)
+  return cachedCatalogue or emptyCatalogue
 end
 function Virtuous:SearchProfessionDirectory(query, filters)
   if type(filters) ~= "table" then filters = { professionId = filters } end
@@ -563,7 +773,11 @@ function Virtuous:SearchProfessionDirectory(query, filters)
   end
   local professionId, category, armorType, slot = filter(filters.professionId), filter(filters.category), filter(filters.armorType), filter(filters.slot)
   local availability = filters.availability or "all"
-  for _, recipe in ipairs(catalogue(self).rows) do
+  local current = catalogue(self, filters.background)
+  if needle == "" and not professionId and not category and not armorType and not slot and (availability == "all" or availability == "")
+    and (not filters.sort or filters.sort == "name") and (not current.overlays or not next(current.overlays)) then return current.rows end
+  for _, source in ipairs(current.rows) do
+    local recipe = current.overlays and current.overlays[source._key] or source
     local known = #recipe.crafters > 0
     local available = availability == "all" or availability == "" or (availability == "known" and known) or (availability == "unknown" and not known)
     if (not professionId or recipe._professionId == professionId) and (not category or recipe._category == category)
@@ -586,8 +800,13 @@ function Virtuous:SearchProfessionDirectory(query, filters)
   end
   return result
 end
-function Virtuous:GetProfessionFilterOptions()
-  local cached, professions = catalogue(self), self:GetCharacterProfessions()
+local standardProfessions = {
+  [171] = "Alchemy", [164] = "Blacksmithing", [185] = "Cooking", [333] = "Enchanting",
+  [202] = "Engineering", [129] = "First Aid", [356] = "Fishing", [182] = "Herbalism",
+  [165] = "Leatherworking", [186] = "Mining", [393] = "Skinning", [197] = "Tailoring",
+}
+function Virtuous:GetProfessionFilterOptions(background)
+  local cached, professions = catalogue(self, background), self:GetCharacterProfessions()
   local signature = {}
   for _, profession in ipairs(professions) do signature[#signature + 1] = tostring(profession.id) .. ":" .. profession.name end
   signature = table.concat(signature, "\031")
@@ -596,6 +815,9 @@ function Virtuous:GetProfessionFilterOptions()
     availability = { { value = "all", label = "All recipes" }, { value = "known", label = "With guild crafters" }, { value = "unknown", label = "No guild crafter yet" } },
     sort = { { value = "name", label = "Name" }, { value = "profession", label = "Profession" }, { value = "availability", label = "Most crafters" }, { value = "skill", label = "Required skill" } } }
   local values = { professions = {}, categories = cached.values.categories, armorTypes = cached.values.armorTypes, slots = cached.values.slots }
+  -- The browser covers every profession, including before its first background
+  -- catalogue finishes. Character ownership only affects native detection.
+  for value, label in pairs(standardProfessions) do values.professions[tostring(value)] = label end
   for value, label in pairs(cached.values.professions) do values.professions[value] = label end
   for _, profession in ipairs(professions) do values.professions[tostring(profession.id)] = profession.name end
   local all = { professions = "All professions", categories = "All categories", armorTypes = "All armor types", slots = "All slots" }
@@ -607,40 +829,84 @@ function Virtuous:GetProfessionFilterOptions()
   cached.options, cached.profileSignature = options, signature
   return options
 end
-function Virtuous:GetProfessionCrafters(recipe, professionId)
+function Virtuous:IsProfessionCatalogueLoading()
+  return pendingCatalogue ~= nil or (self.IsProfessionDirectoryLoading and self:IsProfessionDirectoryLoading()) or false
+end
+function Virtuous:GetProfessionCrafters(recipe, professionId, background)
   local id = type(recipe) == "table" and key(recipe) or tostring(professionId or "") .. ":" .. tostring(recipe)
-  local entry = catalogue(self).indexed[id]
+  local entry = catalogue(self, background).indexed[id]
   return entry and entry.crafters or {}
 end
 
 local events = CreateFrame("Frame")
 for _, event in ipairs({ "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "PLAYER_GUILD_UPDATE", "PLAYER_REGEN_ENABLED", "SPELLS_CHANGED", "SKILL_LINES_CHANGED", "TRADE_SKILL_SHOW", "TRADE_SKILL_CLOSE", "TRADE_SKILL_NAME_UPDATE", "TRADE_SKILL_LIST_UPDATE", "TRADE_SKILL_DATA_SOURCE_CHANGING", "TRADE_SKILL_DATA_SOURCE_CHANGED", "NEW_RECIPE_LEARNED" }) do events:RegisterEvent(event) end
-scheduleScan = function(expected, attempt, forcePull)
+local function backgroundPull(expected, finished)
+  if activeBackgroundPull then activeBackgroundPull.finished(false, true) end
+  local current = { finished = finished, scope = catalogueScope(Virtuous) }
+  activeBackgroundPull = current
+  local task = coroutine.create(function() return Virtuous:PullKnownProfessionRecipes(true) end)
+  local function complete(saved, cancelled)
+    if activeBackgroundPull == current then activeBackgroundPull = nil end
+    finished(saved, cancelled)
+  end
+  local function step()
+    if activeBackgroundPull ~= current then return end
+    if expected ~= generation or catalogueScope(Virtuous) ~= current.scope then complete(false, true); return end
+    -- Keep native queries and metadata processing out of combat as well as
+    -- the wire transfer. Resume the same bounded task afterward.
+    if InCombatLockdown and InCombatLockdown() then C_Timer.After(1, step); return end
+    local ok, saved = coroutine.resume(task)
+    if not ok then
+      setStatus("spells_not_ready", "Recipe spell information is not ready; existing recipes are kept.")
+      complete(false)
+    elseif coroutine.status(task) == "dead" then complete(saved)
+    else C_Timer.After(0.05, step) end
+  end
+  step()
+end
+scheduleScan = function(expected, attempt, forcePull, sharedPull)
   local function scan()
-    if expected ~= generation then return end
-    if not forcePull and windowOpen() then Virtuous:ScanProfessions() else Virtuous:PullKnownProfessionRecipes() end
-    if Virtuous.Refresh then Virtuous:Refresh() end
-    -- Recipe data can settle after SHOW/LIST_UPDATE without another event.
-    -- Retry only transient readiness failures, never foreign or filtered views.
-    if (lastCode == "not_ready" or lastCode == "data_changing" or lastCode == "loading" or lastCode == "spells_not_ready") and attempt < 8 and C_Timer and C_Timer.After then
-      scheduleScan(expected, attempt + 1, forcePull)
+    if expected ~= generation then
+      if sharedPull then recipePullPending = false; if recipePullAgain then recipePullAgain = false; Virtuous:ScheduleProfessionRecipePull() end end
+      return
     end
+    local before = snapshotRevision
+    local function finished(_, cancelled)
+      if not cancelled and (snapshotRevision ~= before or not completedBackgroundPull) then
+        completedBackgroundPull = true
+        if Virtuous.Refresh then Virtuous:Refresh() end
+      end
+      if sharedPull then
+        recipePullPending, recipePullActive = false, false
+        if recipePullAgain then recipePullAgain = false; Virtuous:ScheduleProfessionRecipePull() end
+      elseif not cancelled and (lastCode == "not_ready" or lastCode == "data_changing" or lastCode == "loading" or lastCode == "spells_not_ready") and attempt < 8 and C_Timer and C_Timer.After then
+        -- Readiness retries belong to native events, not every incoming
+        -- metadata row. A later batch naturally supplies another opportunity.
+        scheduleScan(expected, attempt + 1, forcePull)
+      end
+    end
+    if sharedPull then recipePullActive = true end
+    if not forcePull and windowOpen() then Virtuous:ScanProfessions(); finished()
+    elseif C_Timer and C_Timer.After then backgroundPull(expected, finished)
+    else Virtuous:PullKnownProfessionRecipes(); finished() end
   end
   if C_Timer and C_Timer.After then C_Timer.After(attempt == 1 and 0.25 or 0.5, scan) else scan() end
 end
 function Virtuous:ScheduleProfessionRecipePull()
-  if recipePullPending then return end
-  recipePullPending = true
-  local function pull()
-    recipePullPending = false
-    generation = generation + 1
-    scheduleScan(generation, 1, true)
+  if recipePullPending then
+    if recipePullActive then recipePullAgain = true end
+    return
   end
+  recipePullPending = true
+  local function pull() scheduleScan(generation, 1, true, true) end
   if C_Timer and C_Timer.After then C_Timer.After(0.5, pull) else pull() end
 end
 events:SetScript("OnEvent", function(_, event)
   Virtuous:InitializeProfessions()
   if event == "PLAYER_LOGIN" then loginReady = true end
+  if event == "PLAYER_LOGIN" or event == "PLAYER_ENTERING_WORLD" or event == "PLAYER_GUILD_UPDATE" or event == "SPELLS_CHANGED" or event == "SKILL_LINES_CHANGED" or event == "NEW_RECIPE_LEARNED" or event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_CLOSE" then
+    spellEpoch = spellEpoch + 1
+  end
   if event == "TRADE_SKILL_CLOSE" then
     open = false
     generation = generation + 1

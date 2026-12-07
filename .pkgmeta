@@ -4,6 +4,7 @@ ignore:
   - tests
   - scripts
   - docs
+  - data
   - README.md
   - SavedVariables
   - WTF

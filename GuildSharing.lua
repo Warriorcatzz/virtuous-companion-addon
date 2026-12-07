@@ -8,6 +8,7 @@ local MAX_BYTES = 131072
 local MAX_CHUNKS = math.ceil(MAX_BYTES / CHUNK)
 local MAX_TEAMS, MAX_RAIDS, MAX_SIGNUPS, MAX_DIRECTORY = 30, 60, 100, 2500
 local incoming, outgoing, requests, roster = {}, nil, {}, {}
+local rosterByGUID, rosterMembers = {}, {}
 local offers, requested, transferQueue, announcements = {}, {}, {}, {}
 local activeScope, responseAt, requestAt, elapsed, sequence = nil, nil, nil, 0, 0
 local registered = false
@@ -227,19 +228,28 @@ function Virtuous:VisibleDiscordRoster()
 end
 
 function Virtuous:RefreshGuildPeers()
-  roster = {}
+  roster, rosterByGUID, rosterMembers = {}, {}, {}
   if not self:IsGuildMember() then return end
   local function add(alias, identity)
     if roster[alias] == nil then roster[alias] = identity elseif roster[alias] ~= identity then roster[alias] = false end
   end
   local total = GetNumGuildMembers and tonumber((GetNumGuildMembers())) or 0
   for index = 1, total do
-    local name = GetGuildRosterInfo(index)
+    local info = { GetGuildRosterInfo(index) }
+    local name, guid = info[1], info[17]
     if name then
-      local identity = key(name:match("^[^-]+"))
+      local displayName = name:match("^[^-]+")
+      local identity = key(displayName)
       add(key(name), identity)
       add(identity, identity)
       add(identity:match("^%S+"), identity)
+      local member = rosterMembers[identity]
+      if not member then member = { identity = identity, name = displayName }; rosterMembers[identity] = member end
+      if type(guid) == "string" and guid ~= "" then
+        if member.guid == nil then member.guid = guid elseif member.guid ~= guid then member.guid = false end
+        local known = rosterByGUID[guid]
+        if known == nil then rosterByGUID[guid] = member elseif known == false or known.identity ~= identity then rosterByGUID[guid] = false end
+      end
     end
   end
 end
@@ -257,6 +267,33 @@ end
 function Virtuous:GuildPeerIdentity(sender)
   if not self:IsGuildMember() then return nil end
   return guildSender(sender)
+end
+
+-- GUIDs come exclusively from the live native guild roster. Desktop character
+-- links and Discord display names are never membership evidence.
+function Virtuous:GuildPeerNameByGUID(guid)
+  if not self:IsGuildMember() or type(guid) ~= "string" then return nil end
+  local member = rosterByGUID[guid]
+  return member and member.name or nil
+end
+
+function Virtuous:GuildCharacterIdentity(name, guid)
+  if not self:IsGuildMember() then return nil, nil, "not_guild" end
+  if type(guid) == "string" and guid ~= "" then
+    local member = rosterByGUID[guid]
+    if member then return member.identity, member.name end
+  end
+  local identity = guildSender(name)
+  if not identity then
+    local alias = key(tostring(name or ""):match("^[^-]+"))
+    return nil, nil, roster[alias] == false and "ambiguous_name" or "unknown_member"
+  end
+  local member = rosterMembers[identity]
+  if member and member.guid == false then return nil, nil, "ambiguous_name" end
+  if type(guid) == "string" and guid ~= "" and member and member.guid ~= nil then
+    return nil, nil, "guid_mismatch"
+  end
+  return identity, member and member.name or tostring(name or ""):match("^[^-]+")
 end
 
 -- All public protocols share one budget, including discovery and retries.
@@ -312,6 +349,7 @@ end
 
 function Virtuous:ResetGuildSharing()
   incoming, outgoing, requests, roster = {}, nil, {}, {}
+  rosterByGUID, rosterMembers = {}, {}
   offers, requested, transferQueue, announcements = {}, {}, {}, {}
   activeScope, responseAt, requestAt = nil, nil, nil
 end
