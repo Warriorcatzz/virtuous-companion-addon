@@ -89,6 +89,10 @@ local function inbox(offset, team, title, directory)
     officerTools = { authorized = true, entries = { { name = "PRIVATE_OFFICER" } } },
     notices = { "PRIVATE_NOTICE" },
     discordRoster = directory,
+    raidAccess = { revision = stamp(offset), rows = {
+      { wowName = "Viewer", raidIds = { "Team A-raid", "Team B-raid" } },
+      { wowName = "Relay", raidIds = { "Team A-raid", "Team B-raid" } },
+    } },
     raids = { { id = team .. "-raid", title = title or "Guild raid", teamName = team, startsAt = stamp(86400),
       signupCharacterId = "PRIVATE_MAIN_ID", signupCharacterName = "PRIVATE_MAIN_NAME", mySignup = { status = "PRIVATE_SIGNUP" },
       signups = { { characterName = "Raider", discordId = "PRIVATE_SIGNUP_ID" } } } },

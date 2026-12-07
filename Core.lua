@@ -234,8 +234,9 @@ function Virtuous:QueueTicketReply(ticket, message)
   return self:QueueEvent("ticket.reply", { ticketKind = ticket.kind, ticketId = tostring(ticket.id), message = message })
 end
 
-function Virtuous:QueueRaidSignup(raid, action, raidRole)
+function Virtuous:QueueRaidSignup(raid, action)
   if type(raid) ~= "table" or not raid.id then return false, "That raid is not available." end
+  if self.CanViewRaid and not self:CanViewRaid(raid) then return false, "That raid is not available for your teams." end
   if raid.guildShared and not (self.CanRelayEvent and self:CanRelayEvent("raid.signup")) then return false, "This is a guild-shared raid overview. Connect your own desktop Companion to sign up." end
   for _, event in ipairs(VirtuousAddonDB.outbox or {}) do
     if type(event) == "table" and event.type == "raid.signup" and event.payload and tostring(event.payload.eventId) == tostring(raid.id) then
@@ -244,13 +245,13 @@ function Virtuous:QueueRaidSignup(raid, action, raidRole)
   end
   if action == "withdraw" then return self:QueueEvent("raid.signup", { eventId = raid.id, action = "withdraw" }) end
   if not raid.signupCharacterId and not raid.guildShared then return false, "No Main character is assigned to this raid team in the database." end
-  local feral = raid.signupClassName == "Druid" and raid.signupSpec == "Feral Combat"
-  if feral and raidRole ~= "Tank" and raidRole ~= "Melee" then return false, "Choose Tank or Melee for your Feral character." end
   return self:QueueEvent("raid.signup", {
     eventId = raid.id,
     action = "signup",
     characterId = raid.signupCharacterId,
-    raidRole = (feral or raid.guildShared) and (raidRole or "") or "",
+    -- Retain the A1 field for older relay witnesses. The server resolves the
+    -- current Main and its specialization from the website profile.
+    raidRole = "",
   })
 end
 

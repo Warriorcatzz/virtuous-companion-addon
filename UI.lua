@@ -12,7 +12,6 @@ local lastMemberPage = "tickets"
 local ticketMode = "materials"
 local ticketView = "overview"
 local selectedTicket = nil
-local feralRole = nil
 
 local COLORS = {
   background = { 0.025, 0.023, 0.019, 1 },
@@ -461,8 +460,8 @@ end
 local function refreshRaids()
   local page = window.pages.raids
   local raids = Virtuous.VisibleRaids and Virtuous:VisibleRaids() or VirtuousAddonDB.raids or {}
-  local needsFeralRole = false
   for _, row in ipairs(page.rows) do row:Hide() end
+  if Virtuous.RaidEmptyMessage then page.empty:SetText(Virtuous:RaidEmptyMessage()) end
   page.empty:SetShown(#raids == 0)
   for index, raid in ipairs(raids) do
     if index > #page.rows then break end
@@ -502,12 +501,8 @@ local function refreshRaids()
       row.action:SetText("Sign up")
       row.action:SetEnabled(raid.signupCharacterId ~= nil)
     end
-    -- A shared card has no personal Main metadata; the Main can be Feral even
-    -- while the member is playing an alt of another class.
-    if (raid.signupClassName == "Druid" and raid.signupSpec == "Feral Combat" or raid.guildShared and Virtuous.CanRelayEvent) and (raid.guildShared or not raid.mySignup) then needsFeralRole = true end
     row:Show()
   end
-  page.feral:SetShown(needsFeralRole)
 end
 
 local function rankLayoutValid()
@@ -1437,16 +1432,8 @@ function Virtuous:CreateWindow()
 
   local raids = window.pages.raids
   label(raids, "Raid signups", 16, -7, "GameFontNormalLarge")
-  local raidHelp = label(raids, "Check your signup status for each raid.", 16, -30, "GameFontHighlightSmall")
+  local raidHelp = label(raids, "Sign up with your Main and specialization saved on virtuous.dk.", 16, -30, "GameFontHighlightSmall")
   raidHelp:SetTextColor(unpack(COLORS.muted))
-  raids.feral = CreateFrame("Frame", nil, raids)
-  raids.feral:SetSize(226, 24)
-  raids.feral:SetPoint("TOPRIGHT", -16, -5)
-  label(raids.feral, "Feral role:", 0, -6, "GameFontNormalSmall")
-  local tank = button(raids.feral, "Tank", 58, function() feralRole = "Tank"; Virtuous:Notify("Feral role set to Tank.") end)
-  tank:SetPoint("LEFT", 70, 0)
-  local melee = button(raids.feral, "Melee", 58, function() feralRole = "Melee"; Virtuous:Notify("Feral role set to Melee.") end)
-  melee:SetPoint("LEFT", 133, 0)
   raids.empty = label(raids, "Waiting for raid data from your desktop Companion or a guild member.", 28, -104, "GameFontHighlight")
   raids.empty:SetTextColor(unpack(COLORS.muted))
   raids.rows = {}
@@ -1470,7 +1457,7 @@ function Virtuous:CreateWindow()
       local action = row.raid and not row.raid.guildShared and row.raid.mySignup and "withdraw" or "signup"
       local result = row.raid and row.raid.guildShared and VirtuousAddonDB.actionRelayStatus and VirtuousAddonDB.actionRelayStatus[tostring(row.raid.id)]
       if result and result.status == "accepted" and result.action == "signup" then action = "withdraw" end
-      local ok, reason = Virtuous:QueueRaidSignup(row.raid, action, feralRole)
+      local ok, reason = Virtuous:QueueRaidSignup(row.raid, action)
       if not ok then Virtuous:Notify(reason) end
     end)
     row.action:SetPoint("BOTTOMRIGHT", -10, 8)

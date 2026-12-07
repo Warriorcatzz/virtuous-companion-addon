@@ -10,10 +10,12 @@ local MAX_TEAMS, MAX_RAIDS, MAX_SIGNUPS, MAX_DIRECTORY = 30, 60, 100, 2500
 local incoming, outgoing, requests, roster = {}, nil, {}, {}
 local rosterByGUID, rosterMembers = {}, {}
 local offers, requested, transferQueue, announcements = {}, {}, {}, {}
-local activeScope, responseAt, requestAt, elapsed, sequence = nil, nil, nil, 0, 0
+local activeScope, responseAt, requestAt, accessRequestAt, elapsed, sequence = nil, nil, nil, nil, 0, 0
 local registered = false
 local lastBroadcast = -1000
 local lastAddonSend = -1000
+local recordCache, contentCache, accessCache = {}, setmetatable({}, { __mode = "k" }), nil
+local rosterGeneration = 0
 
 local function clock() return GetTime() end
 local function key(value) return tostring(value or ""):lower():gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ") end
@@ -126,14 +128,130 @@ local function decode(payload)
   return snapshot
 end
 
+-- Access is an additive dataset. Older G1 clients reject the short "a"
+-- dataset identifier before requesting it; their raid/directory codec stays
+-- unchanged. Only public character aliases and exact event IDs cross here.
+local function encodeAccess(snapshot, forHash)
+  local access, fields, bytes = snapshot.access, {}, 0
+  local function put(value)
+    value = tostring(value)
+    local field = #value .. ":" .. value
+    bytes = bytes + #field
+    assert(bytes <= MAX_BYTES, "Raid access snapshot is too large")
+    fields[#fields + 1] = field
+  end
+  put(text(snapshot.scope, 100, true))
+  local stamp = assert(revision(access.revision), "Invalid raid access revision")
+  put(forHash and "0" or stamp)
+  assert(type(access.rows) == "table" and #access.rows <= MAX_DIRECTORY)
+  local rows, seen, events, eventSet, sets, setKeys = {}, {}, {}, {}, {}, {}
+  for _, row in ipairs(access.rows) do
+    local name = text(row.wowName, 100, true)
+    local sortKey = key(name)
+    assert(not seen[sortKey], "Duplicate raid access alias")
+    seen[sortKey] = true
+    assert(type(row.raidIds) == "table" and #row.raidIds <= MAX_RAIDS)
+    local ids, unique = {}, {}
+    for _, id in ipairs(row.raidIds) do
+      id = text(tostring(id), 80, true)
+      assert(not unique[id], "Duplicate raid access event")
+      unique[id], ids[#ids + 1] = true, id
+      if not eventSet[id] then eventSet[id], events[#events + 1] = true, id end
+    end
+    table.sort(ids)
+    local signature = table.concat(ids, "\031")
+    if not sets[signature] then sets[signature], setKeys[#setKeys + 1] = ids, signature end
+    rows[#rows + 1] = { wowName = name, signature = signature, sortKey = sortKey }
+  end
+  assert(#events <= MAX_TEAMS * MAX_RAIDS)
+  table.sort(events); put(#events)
+  local eventPositions = {}
+  for index, id in ipairs(events) do eventPositions[id] = index; put(id) end
+  table.sort(setKeys); put(#setKeys)
+  local setPositions = {}
+  for index, signature in ipairs(setKeys) do
+    setPositions[signature] = index
+    local ids = sets[signature]; put(#ids)
+    for _, id in ipairs(ids) do put(eventPositions[id]) end
+  end
+  table.sort(rows, function(a, b) return a.sortKey < b.sortKey end)
+  put(#rows)
+  for _, row in ipairs(rows) do put(row.wowName); put(setPositions[row.signature]) end
+  return table.concat(fields)
+end
+
+local function decodeAccess(payload)
+  assert(type(payload) == "string" and #payload <= MAX_BYTES, "Raid access snapshot is too large")
+  local cursor = 1
+  local function get(limit)
+    local first, last, length = payload:find("^(%d+):", cursor)
+    assert(first and last - first <= 6, "Invalid raid access field")
+    length = tonumber(length)
+    assert(length and length <= limit and last + length <= #payload, "Invalid raid access length")
+    cursor = last + length + 1
+    return payload:sub(last + 1, last + length)
+  end
+  local function count(limit)
+    local value = get(5)
+    assert(value:match("^%d+$") and tonumber(value) <= limit, "Invalid raid access count")
+    return tonumber(value)
+  end
+  local data = { scope = text(get(100), 100, true), access = { revision = assert(revision(get(14))), rows = {} }, teams = {} }
+  local events, sets, seenEvents = {}, {}, {}
+  for index = 1, count(MAX_TEAMS * MAX_RAIDS) do
+    local id = text(get(80), 80, true)
+    assert(not seenEvents[id], "Duplicate raid access event")
+    events[index], seenEvents[id] = id, true
+  end
+  for index = 1, count(MAX_DIRECTORY) do
+    local ids, seen = {}, {}
+    for event = 1, count(MAX_RAIDS) do
+      local position = count(#events)
+      assert(position > 0 and not seen[position], "Invalid raid access event reference")
+      ids[event], seen[position] = events[position], true
+    end
+    sets[index] = ids
+  end
+  local aliases = {}
+  for index = 1, count(MAX_DIRECTORY) do
+    local row = { wowName = text(get(100), 100, true) }
+    local alias = key(row.wowName)
+    assert(not aliases[alias], "Duplicate raid access alias")
+    aliases[alias] = true
+    local position = count(#sets)
+    assert(position > 0, "Invalid raid access set reference")
+    row.raidIds = sets[position]
+    data.access.rows[index] = row
+  end
+  assert(cursor == #payload + 1, "Unexpected raid access fields")
+  return data
+end
+
+local function accessHashPayload(payload)
+  -- The wire/hash access forms differ only in the revision field. Reuse an
+  -- already encoded immutable payload instead of sorting the full map twice.
+  local _, finish, length = payload:find("^(%d+):")
+  local cursor = finish + tonumber(length) + 1
+  local first
+  first, finish, length = payload:find("^(%d+):", cursor)
+  return payload:sub(1, first - 1) .. "1:0" .. payload:sub(finish + tonumber(length) + 1)
+end
+
 local function newer(current, candidate, scope, name)
+  if current == candidate then return false end
   if not current or candidate.revision > current.revision then return true end
   if candidate.revision ~= current.revision then return false end
   -- Syncs can finish in the same second. Resolve ties deterministically so
   -- peers converge instead of repeatedly exchanging equally dated records.
   local function content(value)
-    if value.rows then return fingerprint(encode({ scope = scope, directory = value, teams = {} }, true)) end
-    return fingerprint(encode({ scope = scope, teams = { [name] = value } }, true))
+    local cached = contentCache[value]
+    if cached and cached.scope == scope and cached.name == name and cached.revision == value.revision then return cached.hash end
+    local hash
+    if name == "@access" then hash = fingerprint(encodeAccess({ scope = scope, access = value }, true))
+    elseif value.rows then hash = fingerprint(encode({ scope = scope, directory = value, teams = {} }, true))
+    else hash = fingerprint(encode({ scope = scope, teams = { [name] = value } }, true)) end
+    contentCache[value] = { scope = scope, name = name, revision = value.revision, hash = hash }
+    return hash
   end
   return content(candidate) > content(current)
 end
@@ -141,6 +259,7 @@ end
 local function merge(target, source)
   if not source or source.scope ~= target.scope then return end
   if source.directory and revision(source.directory.revision) and newer(target.directory, source.directory, target.scope) then target.directory = source.directory end
+  if source.access and revision(source.access.revision) and newer(target.access, source.access, target.scope, "@access") then target.access = source.access end
   for name, team in pairs(source.teams or {}) do
     if revision(team.revision) and newer(target.teams[name], team, target.scope, name) then target.teams[name] = team end
   end
@@ -151,8 +270,9 @@ function Virtuous:GetGuildSharedData()
   local shared = VirtuousAddonDB.guildShared
   if not scope or not shared or shared.scope ~= scope then return nil end
   if shared.directory and not revision(shared.directory.revision) then shared.directory = nil end
+  if shared.access and not revision(shared.access.revision) then shared.access = nil end
   for name, team in pairs(shared.teams or {}) do if not revision(team.revision) then shared.teams[name] = nil end end
-  if not shared.directory and not next(shared.teams or {}) then return nil end
+  if not shared.directory and not shared.access and not next(shared.teams or {}) then return nil end
   return shared
 end
 
@@ -184,7 +304,8 @@ function Virtuous:RecordDesktopGuildData()
   for _, row in ipairs(VirtuousAddonDB.discordRoster or {}) do
     public.directory.rows[#public.directory.rows + 1] = { wowName = row.wowName, discordName = row.discordName }
   end
-  for _, raid in ipairs(VirtuousAddonDB.raids or {}) do
+  local guildRaids = type(VirtuousAddonDB.guildRaids) == "table" and VirtuousAddonDB.guildRaids or VirtuousAddonDB.raids or {}
+  for _, raid in ipairs(guildRaids) do
     local name = raid.teamName or raid.team
     if type(name) == "string" and name ~= "" then
       local team = public.teams[name] or { revision = stamp, raids = {} }
@@ -196,6 +317,12 @@ function Virtuous:RecordDesktopGuildData()
       team.raids[#team.raids + 1] = shared
     end
   end
+  local access = VirtuousAddonDB.raidAccess
+  local accessStamp = type(access) == "table" and revision(access.revision)
+  if accessStamp then
+    local valid = pcall(encodeAccess, { scope = scope, access = access })
+    if valid then public.access = { revision = accessStamp, rows = access.rows } end
+  end
   local ok = pcall(encode, public)
   if ok then
     VirtuousAddonDB.desktopPublic = public
@@ -203,13 +330,69 @@ function Virtuous:RecordDesktopGuildData()
   end
 end
 
+local function currentRaidAccess()
+  if not Virtuous:IsGuildMember() then return nil end
+  local data = snapshot().access
+  if not data or not revision(data.revision) then return nil end
+  local guid = UnitGUID and UnitGUID("player")
+  local verifiedName = guid and Virtuous.GuildPeerNameByGUID and Virtuous:GuildPeerNameByGUID(guid)
+  local identity = Virtuous:GuildPeerIdentity(verifiedName or UnitName("player"))
+  if not identity then return nil end
+  local cached = accessCache
+  local scope = Virtuous:GuildScope()
+  if cached and cached.source == data and cached.revision == data.revision and cached.scope == scope
+    and cached.rosterGeneration == rosterGeneration and cached.identity == identity and cached.guid == guid then
+    return cached.allowed ~= false and cached.allowed or nil
+  end
+  local allowed, signature
+  for _, row in ipairs(data.rows or {}) do
+    if Virtuous:GuildPeerIdentity(row.wowName) == identity then
+      local ids, selected = {}, {}
+      for _, id in ipairs(row.raidIds) do selected[tostring(id)] = true; ids[#ids + 1] = tostring(id) end
+      table.sort(ids)
+      local candidate = table.concat(ids, "\031")
+      -- Full and short aliases must agree. An ambiguous/conflicting mapping
+      -- never turns into a union of unrelated members' permissions.
+      if signature and candidate ~= signature then allowed = nil; break end
+      allowed, signature = selected, candidate
+    end
+  end
+  accessCache = { source = data, revision = data.revision, scope = scope, rosterGeneration = rosterGeneration,
+    identity = identity, guid = guid, allowed = allowed or false }
+  return allowed
+end
+
+function Virtuous:IsRaidAccessReady()
+  return self:IsGuildMember() and (self:HasDesktopData() or currentRaidAccess() ~= nil)
+end
+
+function Virtuous:RaidEmptyMessage()
+  if not self:IsRaidAccessReady() then return "Waiting for your raid team information." end
+  return "No upcoming raids for your teams."
+end
+
+function Virtuous:CanViewRaid(raid)
+  if not self:IsGuildMember() then return false end
+  local id = type(raid) == "table" and raid.id or raid
+  if id == nil then return false end
+  id = tostring(id)
+  if self:HasDesktopData() then
+    for _, personal in ipairs(VirtuousAddonDB.raids or {}) do if tostring(personal.id) == id then return true end end
+    return false
+  end
+  local access = currentRaidAccess()
+  return access and access[id] == true or false
+end
+
 function Virtuous:VisibleRaids()
   if not self:IsGuildMember() then return {} end
   if self:HasDesktopData() then return VirtuousAddonDB.raids or {} end
+  local access = currentRaidAccess()
+  if not access then return {} end
   local result, seen = {}, {}
   for name, team in pairs(snapshot().teams) do
     for _, raid in ipairs(team.raids) do
-      if not seen[raid.id] then
+      if access[tostring(raid.id)] and not seen[raid.id] then
         local signups = {}
         for _, signup in ipairs(raid.signups) do signups[#signups + 1] = { characterName = signup.characterName:gsub("|", "||") } end
         result[#result + 1] = { id = raid.id, title = raid.title:gsub("|", "||"), teamName = name:gsub("|", "||"), startsAt = raid.startsAt, signups = signups, guildShared = true }
@@ -228,6 +411,7 @@ function Virtuous:VisibleDiscordRoster()
 end
 
 function Virtuous:RefreshGuildPeers()
+  rosterGeneration, accessCache = rosterGeneration + 1, nil
   roster, rosterByGUID, rosterMembers = {}, {}, {}
   if not self:IsGuildMember() then return end
   local function add(alias, identity)
@@ -311,11 +495,23 @@ end
 local function records()
   local data, result = snapshot(), {}
   local function add(id, value, part)
-    local payload = encode(part)
-    result[id] = { id = id, revision = value.revision, hash = fingerprint(encode(part, true)), payload = payload, data = part }
+    local cached = recordCache[id]
+    if cached and cached.scope == data.scope and cached.source == value and cached.revision == value.revision then
+      result[id] = cached.record; return
+    end
+    local payload = id == "a" and encodeAccess(part) or encode(part)
+    local hash = fingerprint(id == "a" and accessHashPayload(payload) or encode(part, true))
+    local record = { id = id, revision = value.revision, hash = hash, payload = payload, data = part }
+    recordCache[id] = { scope = data.scope, source = value, revision = value.revision, record = record }
+    result[id] = record
   end
   if data.directory then add("d", data.directory, { scope = data.scope, teams = {}, directory = data.directory }) end
   for name, team in pairs(data.teams) do add("t" .. fingerprint(name), team, { scope = data.scope, teams = { [name] = team } }) end
+  if data.access then
+    local part = { scope = data.scope, teams = {}, access = data.access }
+    add("a", data.access, part)
+  end
+  for id in pairs(recordCache) do if not result[id] then recordCache[id] = nil end end
   return result
 end
 
@@ -333,6 +529,7 @@ local function accept(data, sender)
   merge(combined, data)
   local ok = pcall(encode, combined)
   if not ok then return false end
+  if combined.access and not pcall(encodeAccess, combined) then return false end
   combined.receivedFrom = sender:gsub("|", "||")
   VirtuousAddonDB.guildShared = combined
   Virtuous:RebuildDiscordRoster()
@@ -348,10 +545,11 @@ local function send(message)
 end
 
 function Virtuous:ResetGuildSharing()
+  recordCache, contentCache, accessCache = {}, setmetatable({}, { __mode = "k" }), nil
   incoming, outgoing, requests, roster = {}, nil, {}, {}
   rosterByGUID, rosterMembers = {}, {}
   offers, requested, transferQueue, announcements = {}, {}, {}, {}
-  activeScope, responseAt, requestAt = nil, nil, nil
+  activeScope, responseAt, requestAt, accessRequestAt = nil, nil, nil, nil
 end
 
 function Virtuous:StartGuildSharing()
@@ -369,6 +567,7 @@ function Virtuous:StartGuildSharing()
   activeScope = scope
   if not VirtuousAddonDB.desktopPublic and self:HasDesktopData() then self:RecordDesktopGuildData() end
   requestAt = clock() + 2 + math.random() * 3
+  accessRequestAt = clock() + 4 + math.random() * 3
   responseAt = clock() + 1 + math.random() * 4
   if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() elseif GuildRoster then GuildRoster() end
 end
@@ -380,6 +579,15 @@ function Virtuous:ReceiveGuildMessage(prefix, message, channel, sender)
   if not identity then return end
   local player = UnitName("player")
   if identity == guildSender(player) then return end
+  local accessHash = message:match("^A:([%da-f]+)$")
+  if accessHash then
+    local requestKey = "a:" .. identity
+    if #accessHash ~= 16 or (requests[requestKey] and clock() - requests[requestKey] < 30) then return end
+    requests[requestKey] = clock()
+    local access = safeRecords().a
+    if access and access.hash ~= accessHash and not responseAt then responseAt = math.max(clock() + 1 + math.random() * 4, lastBroadcast + 30) end
+    return
+  end
   local known = message:match("^Q:([%da-f]+)$")
   if known then
     if #known ~= 16 or (requests[identity] and clock() - requests[identity] < 30) then return end
@@ -390,14 +598,15 @@ function Virtuous:ReceiveGuildMessage(prefix, message, channel, sender)
   end
   local dataset, stamp, hash = message:match("^V:([dt%da-f]+):(%d+):([%da-f]+)$")
   if dataset then
-    if (#dataset ~= 17 and dataset ~= "d") or not revision(stamp) or #hash ~= 16 then return end
+    if (#dataset ~= 17 and dataset ~= "d" and dataset ~= "a") or not revision(stamp) or #hash ~= 16 then return end
     local own = safeRecords()[dataset]
     local candidate = { revision = stamp, hash = hash, sender = identity, due = clock() + 3 }
     if not metadataNewer(candidate, own) then return end
     if own and own.hash == hash then
       -- Identical content needs only a version bump, never another transfer.
       local part = own.data
-      if part.directory then part = { scope = part.scope, teams = {}, directory = { revision = stamp, rows = part.directory.rows } }
+      if part.access then part = { scope = part.scope, teams = {}, access = { revision = stamp, rows = part.access.rows } }
+      elseif part.directory then part = { scope = part.scope, teams = {}, directory = { revision = stamp, rows = part.directory.rows } }
       else
         local name, team = next(part.teams)
         part = { scope = part.scope, teams = { [name] = { revision = stamp, raids = team.raids } } }
@@ -406,7 +615,7 @@ function Virtuous:ReceiveGuildMessage(prefix, message, channel, sender)
       offers[dataset], requested[dataset] = nil, nil
     elseif metadataNewer(candidate, offers[dataset]) then
       local count = 0; for _ in pairs(offers) do count = count + 1 end
-      if offers[dataset] or count < MAX_TEAMS + 1 then offers[dataset] = candidate end
+      if offers[dataset] or count < MAX_TEAMS + 2 then offers[dataset] = candidate end
     end
     return
   end
@@ -427,7 +636,7 @@ function Virtuous:ReceiveGuildMessage(prefix, message, channel, sender)
   id, dataset, stamp, hash, total = message:match("^H:([%d%-]+):([dt%da-f]+):(%d+):([%da-f]+):(%d+)$")
   if id then
     total = tonumber(total)
-    if #id > 32 or #hash ~= 16 or (#dataset ~= 17 and dataset ~= "d") or not revision(stamp) or not total or total < 1 or total > MAX_CHUNKS then return end
+    if #id > 32 or #hash ~= 16 or (#dataset ~= 17 and dataset ~= "d" and dataset ~= "a") or not revision(stamp) or not total or total < 1 or total > MAX_CHUNKS then return end
     if not metadataNewer({ revision = stamp, hash = hash }, safeRecords()[dataset]) then return end
     if incoming[identity] then return end
     local count = 0; for _ in pairs(incoming) do count = count + 1 end
@@ -450,13 +659,13 @@ function Virtuous:ReceiveGuildMessage(prefix, message, channel, sender)
   if stream.count ~= stream.total then return end
   incoming[identity] = nil
   local payload = table.concat(stream.parts)
-  local ok, data = pcall(decode, payload)
+  local ok, data = pcall(stream.dataset == "a" and decodeAccess or decode, payload)
   if not ok or data.scope ~= activeScope then return end
   local teamName, team = next(data.teams)
-  local value = data.directory or team
-  if not value or (data.directory and teamName) or (teamName and next(data.teams, teamName)) then return end
-  if stream.dataset ~= (data.directory and "d" or "t" .. fingerprint(teamName)) or value.revision ~= stream.revision then return end
-  if fingerprint(encode(data, true)) ~= stream.hash then return end
+  local value = data.access or data.directory or team
+  if not value or ((data.access or data.directory) and teamName) or (teamName and next(data.teams, teamName)) then return end
+  if stream.dataset ~= (data.access and "a" or data.directory and "d" or "t" .. fingerprint(teamName)) or value.revision ~= stream.revision then return end
+  if fingerprint(data.access and encodeAccess(data, true) or encode(data, true)) ~= stream.hash then return end
   if accept(data, identity) then
     requested[stream.dataset], offers[stream.dataset] = nil, nil
   end
@@ -476,6 +685,12 @@ frame:SetScript("OnUpdate", function(_, delta)
   if requestAt and current >= requestAt then
     local _, hash = encodedSnapshot()
     if send("Q:" .. (hash or "0000000000000000")) then requestAt = current + (hash and 300 or 30) else requestAt = current + 5 end
+    return
+  end
+  if accessRequestAt and current >= accessRequestAt then
+    local access = safeRecords().a
+    if send("A:" .. (access and access.hash or "0000000000000000")) then accessRequestAt = current + (access and 300 or 30)
+    else accessRequestAt = current + 5 end
     return
   end
   if responseAt and current >= responseAt then

@@ -62,7 +62,7 @@ VirtuousAddonDB = { officerTools = { authorized = true, entries = {} } }
 -- a hidden dependency on displaying other members.
 local refreshRaids = getUpvalue(Virtuous.Refresh, "refreshRaids")
 local raidPage = window.pages.raids
-raidPage.empty, raidPage.feral = region(), region()
+raidPage.empty = region()
 local raidRow = region()
 for _, name in ipairs({ "title", "team", "meta", "character", "status", "action" }) do raidRow[name] = region() end
 raidRow.withdraw = region()
@@ -70,6 +70,7 @@ raidPage.rows = { raidRow }
 local raid = {
   id = "raid-1", title = "Thursday raid", teamName = "Blue",
   startsAt = "2026-12-10T20:00:00Z", signupCharacterId = "main-1", signupCharacterName = "Yourmain",
+  signupClassName = "Druid", signupSpec = "Feral Combat",
   mySignup = { status = "available" },
   signups = { { characterName = "Othermember One" }, { characterName = "Othermember Two" } },
 }
@@ -107,7 +108,7 @@ VirtuousAddonDB.outbox = {}
 refreshRaids()
 assert(raidRow.action.enabled and raidRow.action.text == "Sign up")
 assert(raidRow.withdraw:IsShown() and raidRow.withdraw.enabled, "A member can withdraw a signup made elsewhere without a personal desktop snapshot")
-assert(raidPage.feral:IsShown(), "Shared signup keeps a Feral Main's role selectable when the logged-in alt is another class")
+assert(not raidPage.feral, "Signup uses the website Main specialization without a role selector")
 assert(raidRow.status.text ~= "Signed up" and not raidRow.character.text:find("desktop", 1, true))
 VirtuousAddonDB.outbox = { { type = "raid.signup", payload = { eventId = "raid-1", action = "signup" } } }
 refreshRaids()

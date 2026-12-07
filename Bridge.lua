@@ -23,6 +23,10 @@ function Virtuous:ConsumeDesktopInbox()
   VirtuousAddonDB.outbox = remaining
   if type(VirtuousDesktopInbox.tickets) == "table" then VirtuousAddonDB.tickets = VirtuousDesktopInbox.tickets end
   if type(VirtuousDesktopInbox.raids) == "table" then VirtuousAddonDB.raids = VirtuousDesktopInbox.raids end
+  -- Public raid eligibility has its own original server revision. Never turn
+  -- an older desktop's missing field into guild-wide raid access.
+  VirtuousAddonDB.guildRaids = type(VirtuousDesktopInbox.guildRaids) == "table" and VirtuousDesktopInbox.guildRaids or nil
+  VirtuousAddonDB.raidAccess = type(VirtuousDesktopInbox.raidAccess) == "table" and VirtuousDesktopInbox.raidAccess or nil
   if type(VirtuousDesktopInbox.characters) == "table" then VirtuousAddonDB.characters = VirtuousDesktopInbox.characters end
   if type(VirtuousDesktopInbox.professionDirectory) == "table" then
     VirtuousAddonDB.professionDirectory = VirtuousDesktopInbox.professionDirectory

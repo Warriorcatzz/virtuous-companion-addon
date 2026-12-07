@@ -20,6 +20,11 @@ helper as the witness. This deliberately trusts guild desktop witnesses;
 native chat identity cannot be cryptographically proven to the HTTPS server.
 Payload fingerprints detect changes and corruption, not author signatures.
 
+Raid signup resolves the current participating Main and its specialization from
+the owner's website profile. Logged-in alts and client-supplied role choices
+cannot override that Main. The A1 `raidRole` field remains for older witnesses,
+but updated addons send it empty and the server derives the effective role.
+
 Only the action payload is forwarded by targeted addon whispers. A helper can
 read that payload. Personal ticket history, account snapshots, desktop tokens,
 and officer tools are never sent through this relay. Public raid/profession

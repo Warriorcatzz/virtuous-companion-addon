@@ -136,6 +136,8 @@ alice:login(); courier:login()
 assert(not alice.addon:HasDesktopData())
 assert(alice.addon:CanRelayEvent("raid.signup") and alice.addon:CanRelayEvent("ticket.absence.create"))
 assert(not alice.addon:CanRelayEvent("guild.rank") and not alice.addon:CanRelayEvent("officer.promote"), "Relay never authorizes officer actions")
+db(alice).guildShared = { scope = SCOPE, teams = {}, access = { revision = stamp(), rows = { { wowName = "Alice", raidIds = { "raid-1" } } } } }
+assert(not alice.addon:QueueRaidSignup({ id = "another-team-raid", guildShared = true }, "signup"), "Another team's raid cannot queue through a helper")
 assert(alice.addon:QueueRaidSignup({ id = "raid-1", guildShared = true }, "signup", ""), "The actual signup action works from an addon-only shared raid view")
 local own = db(alice).outbox[1]
 own.payload.actorDiscordId, own.payload.characterId = "PRIVATE_OWNER_OVERRIDE", "PRIVATE_CHARACTER_OVERRIDE"

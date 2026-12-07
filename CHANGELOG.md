@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.6 - 2026-12-08
+
+- Show addon-only members their own eligible raids using dated public character access data, including linked alts and shared raids.
+- Share public events for all teams separately from the desktop owner's private signup snapshot.
+- Hide unrelated raids while membership data is missing, expired or ambiguous, and recheck eligibility when an action is clicked.
+- Remove the Feral Tank/Melee selector; signup uses the current Main and specialization recorded on the website.
+
 ## 0.13.5 - 2026-12-07
 
 - Ship the public 2,494-recipe ForeverDB catalogue inside the addon, available immediately without a desktop app or a peer download.
