@@ -269,7 +269,10 @@ function Virtuous:UpdateGuildAccess(rosterChanged)
   if not VirtuousAddonDB then return end
   local scope = self:GuildScope()
   if not scope then
-    VirtuousAddonDB.guildShared, VirtuousAddonDB.professionShared = nil, nil
+    VirtuousAddonDB.guildShared = nil
+    -- Guild APIs can be unavailable during login, and SavedVariables are
+    -- shared with non-guild alts. Keep profession observations on disk;
+    -- guildStore gates access and validates their guild identity and build.
     VirtuousAddonDB.relay, VirtuousAddonDB.relayOutbox, VirtuousAddonDB.relayReceipts = nil, nil, nil
     VirtuousAddonDB.actionRelayAssignments = nil
     VirtuousAddonDB.actionRelayCompleted = nil
@@ -287,7 +290,7 @@ function Virtuous:UpdateGuildAccess(rosterChanged)
         VirtuousAddonDB.actionRelayCompleted = nil
       end
     end
-    -- Peer data never crosses guilds or survives logging into a non-member.
+    -- Raid snapshots follow the active guild scope.
     if VirtuousAddonDB.guildShared and VirtuousAddonDB.guildShared.scope ~= scope then VirtuousAddonDB.guildShared = nil end
     self.activeGuildScope = scope
   end

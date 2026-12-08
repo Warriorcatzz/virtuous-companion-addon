@@ -16,6 +16,12 @@ cache. `ProfessionSharing.lua` synchronizes it through `VIRTUOUS_P1`. The privat
 desktop inbox, outbox, account characters and uploadable `professionScans` remain
 separate.
 
+The profession cache survives login while native guild information is loading
+and stays saved when a non-guild alt is active. It remains inaccessible to
+nonmembers; the current guild identity and client build must match before it
+can be displayed or shared again. Temporary API unavailability never deletes
+saved profession observations.
+
 ## Character dates and conflicting knowledge
 
 Each character/profession dataset has a stable key, original metadata date, a
@@ -107,6 +113,13 @@ arrive; the next index includes the pending changes. Simultaneous peer offers
 use a deterministic initiator, and canonical discovery accompanies legacy
 discovery. Bounded `professionSyncStatus` fields retain the latest send/receive
 and rejection counters for troubleshooting; they produce no background chat.
+
+Offline members retain their recorded crafts, but profession and action
+transfers require an online peer. A matching native player-not-found error
+blocks further automatic whispers to that peer until an offline-to-online
+roster transition or an incoming addon whisper confirms recovery. The original
+chat message remains visible. Bounded `guildWhisperStatus` fields record the
+latest failed target, protocol, packet type and time without packet contents.
 
 ## Verification
 

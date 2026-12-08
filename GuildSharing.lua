@@ -9,6 +9,8 @@ local MAX_CHUNKS = math.ceil(MAX_BYTES / CHUNK)
 local MAX_TEAMS, MAX_RAIDS, MAX_SIGNUPS, MAX_DIRECTORY = 30, 60, 100, 2500
 local incoming, outgoing, requests, roster = {}, nil, {}, {}
 local rosterByGUID, rosterMembers = {}, {}
+local unreachablePeers, whisperAttempts = {}, {}
+local lastPeerRefreshAt = -1000
 local offers, requested, transferQueue, announcements = {}, {}, {}, {}
 local activeScope, responseAt, requestAt, accessRequestAt, elapsed, sequence = nil, nil, nil, nil, 0, 0
 local registered = false
@@ -412,6 +414,7 @@ end
 
 function Virtuous:RefreshGuildPeers()
   rosterGeneration, accessCache = rosterGeneration + 1, nil
+  local previousMembers = rosterMembers
   roster, rosterByGUID, rosterMembers = {}, {}, {}
   if not self:IsGuildMember() then return end
   local function add(alias, identity)
@@ -429,12 +432,18 @@ function Virtuous:RefreshGuildPeers()
       add(identity:match("^%S+"), identity)
       local member = rosterMembers[identity]
       if not member then member = { identity = identity, name = displayName }; rosterMembers[identity] = member end
+      member.online = member.online or info[9] == true
       if type(guid) == "string" and guid ~= "" then
         if member.guid == nil then member.guid = guid elseif member.guid ~= guid then member.guid = false end
         local known = rosterByGUID[guid]
         if known == nil then rosterByGUID[guid] = member elseif known == false or known.identity ~= identity then rosterByGUID[guid] = false end
       end
     end
+  end
+  for identity in pairs(unreachablePeers) do
+    local previous, current = previousMembers[identity], rosterMembers[identity]
+    -- Repeated stale-online roster updates are not evidence of recovery.
+    if previous and current and previous.online == false and current.online then unreachablePeers[identity] = nil end
   end
 end
 
@@ -451,6 +460,37 @@ end
 function Virtuous:GuildPeerIdentity(sender)
   if not self:IsGuildMember() then return nil end
   return guildSender(sender)
+end
+
+-- Membership includes offline crafters. Only transport requires reachability.
+function Virtuous:GuildPeerOnline(sender)
+  if not self:IsGuildMember() then return false end
+  local identity = guildSender(sender)
+  local member = identity and rosterMembers[identity]
+  return member ~= nil and member.online == true and not unreachablePeers[identity]
+end
+
+function Virtuous:GuildWhisperUnavailable(message)
+  local template = ERR_CHAT_PLAYER_NOT_FOUND_S
+  if type(message) ~= "string" or type(template) ~= "string" then return end
+  local first, last = template:find("%s", 1, true)
+  if not first then return end
+  local prefix, suffix = template:sub(1, first - 1), template:sub(last + 1)
+  if message:sub(1, #prefix) ~= prefix or (#suffix > 0 and message:sub(-#suffix) ~= suffix) then return end
+  local target = message:sub(#prefix + 1, #message - #suffix)
+  local identity = guildSender(target)
+  local attempt = identity and whisperAttempts[identity]
+  if not attempt or clock() - attempt.at > 5 then return end
+  unreachablePeers[identity], whisperAttempts[identity] = true, nil
+  local diagnostic = VirtuousAddonDB.guildWhisperStatus or {}
+  VirtuousAddonDB.guildWhisperStatus = diagnostic
+  diagnostic.unavailableCount = math.min(1000000, (tonumber(diagnostic.unavailableCount) or 0) + 1)
+  diagnostic.lastUnavailableAt, diagnostic.lastUnavailableTarget = time(), target:sub(1, 160)
+  diagnostic.lastUnavailableProtocol, diagnostic.lastUnavailableType = attempt.prefix, attempt.kind
+  if clock() - lastPeerRefreshAt >= 5 then
+    lastPeerRefreshAt = clock()
+    if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() elseif GuildRoster then GuildRoster() end
+  end
 end
 
 -- GUIDs come exclusively from the live native guild roster. Desktop character
@@ -483,12 +523,15 @@ end
 -- All public protocols share one budget, including discovery and retries.
 function Virtuous:TryGuildAddonSend(prefix, message, channel, target)
   if not self:IsGuildMember() or #prefix + #message > 255 or clock() - lastAddonSend < 0.25 - 0.00001 then return false end
-  if channel ~= "GUILD" and (channel ~= "WHISPER" or not guildSender(target)) then return false end
+  if channel ~= "GUILD" and (channel ~= "WHISPER" or not self:GuildPeerOnline(target)) then return false end
   local fn = C_ChatInfo and C_ChatInfo.SendAddonMessage or SendAddonMessage
   if not fn then return false end
   local ok, result = pcall(fn, prefix, message, channel, target)
   -- Failed attempts also consume a slot: never spin on Blizzard throttling.
   lastAddonSend = clock()
+  if channel == "WHISPER" then
+    whisperAttempts[guildSender(target)] = { at = clock(), prefix = prefix, kind = message:sub(1, 1) }
+  end
   return ok and (result == nil or result == true or result == 0)
 end
 
@@ -548,6 +591,7 @@ function Virtuous:ResetGuildSharing()
   recordCache, contentCache, accessCache = {}, setmetatable({}, { __mode = "k" }), nil
   incoming, outgoing, requests, roster = {}, nil, {}, {}
   rosterByGUID, rosterMembers = {}, {}
+  unreachablePeers, whisperAttempts = {}, {}
   offers, requested, transferQueue, announcements = {}, {}, {}, {}
   activeScope, responseAt, requestAt, accessRequestAt = nil, nil, nil, nil
 end
@@ -673,7 +717,20 @@ end
 
 local frame = CreateFrame("Frame")
 frame:RegisterEvent("CHAT_MSG_ADDON")
-frame:SetScript("OnEvent", function(_, _, ...) Virtuous:ReceiveGuildMessage(...) end)
+frame:RegisterEvent("CHAT_MSG_SYSTEM")
+frame:SetScript("OnEvent", function(_, event, ...)
+  if event == "CHAT_MSG_SYSTEM" then Virtuous:GuildWhisperUnavailable(...); return end
+  local prefix, message, channel, sender = ...
+  if channel == "WHISPER" and (prefix == PREFIX or prefix == "VIRTUOUS_P1" or prefix == "VIRTUOUS_A1") then
+    local identity = Virtuous:GuildPeerIdentity(sender)
+    if identity and rosterMembers[identity] then
+      -- A native incoming whisper is fresh liveness evidence even when the
+      -- roster's online flag has not caught up yet. Never hide chat errors.
+      rosterMembers[identity].online, unreachablePeers[identity], whisperAttempts[identity] = true, nil, nil
+    end
+  end
+  Virtuous:ReceiveGuildMessage(prefix, message, channel, sender)
+end)
 frame:SetScript("OnUpdate", function(_, delta)
   elapsed = elapsed + delta
   if elapsed < 0.25 then return end

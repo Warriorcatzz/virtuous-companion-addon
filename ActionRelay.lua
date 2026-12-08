@@ -280,17 +280,17 @@ function Virtuous:ReceiveActionRelay(prefix, message, channel, sender)
 end
 local function work()
   for identity, stream in pairs(incoming) do
-    if not Virtuous:GuildPeerIdentity(stream.address) or clock() - stream.started > 120 then incoming[identity] = nil
+    if not Virtuous:GuildPeerOnline(stream.address) or clock() - stream.started > 120 then incoming[identity] = nil
     elseif clock() - stream.at > 4 then
       local missing = {}; for i = 1, stream.total do if not stream.parts[i] then missing[#missing + 1] = i; if #missing == 16 then break end end end
       control("N|" .. stream.id .. "|" .. table.concat(missing, ","), stream.address); stream.at = clock()
     end
   end
   for id, entry in pairs(completed) do if clock() - entry.at > 300 then completed[id] = nil end end
-  if #controls > 0 then local entry = controls[1]; if not Virtuous:GuildPeerIdentity(entry[2]) or send(entry[1], "WHISPER", entry[2]) then table.remove(controls, 1) end; return end
+  if #controls > 0 then local entry = controls[1]; if not Virtuous:GuildPeerOnline(entry[2]) or send(entry[1], "WHISPER", entry[2]) then table.remove(controls, 1) end; return end
   if outgoing then
     local stream = outgoing
-    if not Virtuous:GuildPeerIdentity(stream.address) or clock() - stream.started > 120 then
+    if not Virtuous:GuildPeerOnline(stream.address) or clock() - stream.started > 120 then
       if stream.kind == "r" then sentReceipts[stream.marker] = clock() + 300 + math.random() * 60 end
       outgoing = nil; return
     end
@@ -315,7 +315,7 @@ local function work()
     local marker = key(receipt)
     if (sentReceipts[marker] or 0) <= clock() then
       local target = receipt.origin.name .. (receipt.origin.realm ~= "" and ("-" .. receipt.origin.realm) or "")
-      if Virtuous:GuildPeerIdentity(target) and Virtuous:GuildPeerIdentity(target) ~= Virtuous:GuildPeerIdentity(UnitName("player")) then
+      if Virtuous:GuildPeerOnline(target) and Virtuous:GuildPeerIdentity(target) ~= Virtuous:GuildPeerIdentity(UnitName("player")) then
         local ok, wire = pcall(receiptWire, receipt)
         if ok then start("r", wire, target, marker); sentReceipts[marker] = clock() + 120; return end
       end
@@ -331,7 +331,7 @@ local function work()
       if envelope and (attempts[envelope.fingerprint] or 0) <= clock() then
         local selected, selectedIdentity
         for identity, peer in pairs(peers) do
-          if peer.untilAt > clock() and Virtuous:GuildPeerIdentity(peer.address) then
+          if peer.untilAt > clock() and Virtuous:GuildPeerOnline(peer.address) then
             if not selected or (peer.last or -1000) < (selected.last or -1000) then selected, selectedIdentity = peer, identity end
           end
         end

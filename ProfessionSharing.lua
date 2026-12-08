@@ -532,7 +532,7 @@ function Virtuous:ReceiveProfessionMessage(prefix, message, channel, sender)
 end
 
 local function workSession(s)
-  if not Virtuous:GuildPeerIdentity(s.address) or now() - s.last > 60 or now() - s.started > 900 then closeSession(); return end
+  if not Virtuous:GuildPeerOnline(s.address) or now() - s.last > 60 or now() - s.started > 900 then closeSession(); return end
   if s.job then
     local ok = coroutine.resume(s.job)
     if not ok then rejected("record"); closeSession(); return end
@@ -672,13 +672,14 @@ frame:SetScript("OnUpdate", function(_, delta)
     elseif Virtuous.Refresh then Virtuous:Refresh() end
   end
   if currentSession then workSession(currentSession); return end
-  if waitingOffer then if now() - waitingOffer.at > 20 then waitingOffer = nil end; return end
+  if waitingOffer then if not Virtuous:GuildPeerOnline(waitingOffer.address) or now() - waitingOffer.at > 20 then waitingOffer = nil end; return end
   for peer, deadline in pairs(leases) do if deadline <= now() then leases[peer] = nil end end
   if not index then return end
   if offer and now() >= offer.due then
+    if not Virtuous:GuildPeerOnline(offer.address) then offer = nil; return end
     local suffix = offer.canonical and ("|" .. offer.wireScope .. "|" .. clubClaim()) or ""
     local source = offer.canonical and index or legacyIndex
-    if Virtuous:GuildPeerIdentity(offer.address) and send("O|" .. hash(offer.peer) .. "|" .. source.root .. suffix, "GUILD") then
+    if send("O|" .. hash(offer.peer) .. "|" .. source.root .. suffix, "GUILD") then
       waitingOffer = { peer = offer.peer, address = offer.address, wireScope = offer.wireScope, canonical = offer.canonical, at = now() }; offer = nil
     end
     return

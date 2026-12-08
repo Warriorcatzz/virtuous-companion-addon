@@ -38,6 +38,9 @@ local function client(name, records, legacyOffers)
   function addon:GuildPeerIdentity(sender)
     if sender == "Alice" or sender == "Bob" then return sender:lower() end
   end
+  function addon:GuildPeerOnline(sender)
+    return self:GuildPeerIdentity(sender) ~= nil and not (state.offlinePeers or {})[sender]
+  end
   function addon:TryGuildAddonSend(prefix, message, channel, target)
     assert(prefix == PREFIX and #prefix + #message <= 255)
     if clock - state.sentAt < 0.25 - 0.00001 then return false end
@@ -161,5 +164,25 @@ alice.addon:ReceiveProfessionMessage(PREFIX, "S|0000000000000000|71309|fffffffff
 local diagnostic = alice.addon:ProfessionSharingStatus()
 assert(diagnostic.lastReceiveSender == "Unknown" and diagnostic.rejected.identity == 1, "A rejected guild identity is diagnosable without verbose packet logs")
 assert(diagnostic.lastSentAt and diagnostic.lastSentType and not diagnostic.log)
+
+-- Disconnect during a large transfer. Membership alone must not keep the
+-- session alive and send hundreds of chunks to the missing player.
+reset()
+alice = client("Alice", { ["r:202:107"] = envelope(string.rep("x", 10000)) })
+bob = client("Bob")
+local disconnectedAt
+beforeDelivery = function(packet)
+  if disconnectedAt and packet.sender == "Bob" then return false end
+  if not disconnectedAt and packet.sender == "Alice" and packet.message:match("^D|") then
+    disconnectedAt = clock
+    alice.offlinePeers = { Bob = true }
+  end
+end
+pump(45)
+assert(disconnectedAt, "The fixture disconnects an active multi-chunk peer")
+for _, packet in ipairs(history) do
+  assert(not (packet.at > disconnectedAt and packet.sender == "Alice" and packet.channel == "WHISPER" and packet.target == "Bob"), "A disconnected peer receives no further automatic chunks or retries")
+end
+assert(alice.addon:ProfessionSharingStatus().phase == "idle", "An offline peer ends the active profession session")
 
 print("Profession transport: generation churn, mixed-version reciprocal offers, indexed renewal, frame budgets and bounded diagnostics passed")

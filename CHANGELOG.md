@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.7 - 2026-12-08
+
+- Preserve saved guild crafts while guild information loads at login and when a non-guild alt is active.
+- Stop profession and action sync whispers to offline or unreachable guild members while keeping their recorded crafts.
+- Record bounded diagnostics for native player-not-found failures and resume after confirmed peer recovery.
+
 ## 0.13.6 - 2026-12-08
 
 - Show addon-only members their own eligible raids using dated public character access data, including linked alts and shared raids.
