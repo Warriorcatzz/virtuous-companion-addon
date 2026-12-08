@@ -1,6 +1,7 @@
 local _, Virtuous = ...
 local COLUMN_WIDTH = 108
 local discordNames = {}
+local ownerSource, ownerAliases, characterOwners
 
 local function key(value)
   return strtrim(tostring(value or "")):gsub("%s+", " "):lower()
@@ -13,6 +14,7 @@ end
 
 function Virtuous:RebuildDiscordRoster()
   discordNames = {}
+  ownerSource, ownerAliases, characterOwners = nil, nil, nil
   local entries = self.VisibleDiscordRoster and self:VisibleDiscordRoster() or VirtuousAddonDB.discordRoster or {}
   for _, entry in ipairs(entries) do
     local name = key(entry.wowName)
@@ -25,6 +27,61 @@ function Virtuous:RebuildDiscordRoster()
       end
     end
   end
+end
+
+local function ownerIndex(self)
+  local links = self.VisibleCharacterLinks and self:VisibleCharacterLinks() or {}
+  if ownerSource == links then return end
+  ownerSource, ownerAliases, characterOwners = links, {}, {}
+  for _, row in ipairs(links) do
+    local name, owner = key(row.wowName), key(row.ownerCharacter)
+    if name ~= "" and owner ~= "" then
+      if characterOwners[name] == nil then characterOwners[name] = owner
+      elseif characterOwners[name] ~= owner then characterOwners[name] = false end
+    end
+  end
+  for name, owner in pairs(characterOwners) do
+    if owner then
+      ownerAliases[owner] = ownerAliases[owner] or {}
+      ownerAliases[owner][#ownerAliases[owner] + 1] = name
+    end
+  end
+end
+
+function Virtuous:GetCrafterPresence(crafter)
+  if not crafter or not self.GuildCharacterPresence or (self.IsGuildMember and not self:IsGuildMember()) then return { state = "unknown" } end
+  local original = self:GuildCharacterPresence(crafter.characterName, crafter.characterGuid)
+  if not original then return { state = "unknown" } end
+  if original.online then
+    return { state = "online", characterName = original.name, whisperTarget = original.whisperTarget, isCurrentCharacter = original.isCurrentCharacter }
+  end
+  ownerIndex(self)
+  local owner = characterOwners[key(original.name)]
+  local aliasOwner = characterOwners[key(crafter.characterName)]
+  if owner == false or aliasOwner == false or (owner and aliasOwner and owner ~= aliasOwner) then return { state = "offline" } end
+  owner = owner or aliasOwner
+  local chosen
+  for _, name in ipairs(owner and ownerAliases[owner] or {}) do
+    local candidate = self:GuildCharacterPresence(name)
+    local candidateOwner = candidate and characterOwners[key(candidate.name)]
+    if candidate and candidate.online and candidate.identity ~= original.identity and candidateOwner ~= false and (not candidateOwner or candidateOwner == owner)
+      and (not chosen or key(candidate.name) < key(chosen.name)) then chosen = candidate end
+  end
+  if chosen then
+    return { state = "alt", characterName = chosen.name, whisperTarget = chosen.whisperTarget, isCurrentCharacter = chosen.isCurrentCharacter }
+  end
+  return { state = "offline" }
+end
+
+function Virtuous:OpenCrafterWhisper(crafter)
+  -- Resolve again on the click: presence may have changed since rendering.
+  if self.RefreshGuildPeers then self:RefreshGuildPeers() end
+  local presence = self:GetCrafterPresence(crafter)
+  if not presence.whisperTarget or presence.isCurrentCharacter then return false end
+  if ChatFrameUtil and ChatFrameUtil.SendTell then ChatFrameUtil.SendTell(presence.whisperTarget)
+  elseif ChatFrame_SendTell then ChatFrame_SendTell(presence.whisperTarget)
+  else return false end
+  return true
 end
 
 function Virtuous:DiscordNameForCharacter(value)

@@ -65,7 +65,7 @@ for _, key in ipairs({ "title", "meta", "empty", "pageText", "previous", "next" 
 page.detail.rows = {}
 for index = 1, 6 do
   local row = region()
-  row.character, row.discord = region(), region()
+  row.character, row.discord, row.online = region(), region(), region()
   page.detail.rows[index] = row
 end
 page.rows = {}

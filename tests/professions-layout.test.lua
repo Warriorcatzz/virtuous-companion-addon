@@ -144,6 +144,11 @@ end
 function Virtuous:GetCharacterProfessions() return { { id = 197, name = "Tailoring", rank = 300, maxRank = 300 }, { id = 333, name = "Enchanting", rank = 280, maxRank = 300 } } end
 function Virtuous:SearchProfessionDirectory() return recipes end
 function Virtuous:GetProfessionCrafters() return providers end
+function Virtuous:GetCrafterPresence(crafter)
+  return crafter.characterName == "Crafter 1" and { state = "alt", characterName = "Known Alt", whisperTarget = "Known Alt" } or { state = "offline" }
+end
+local clickedCrafter
+function Virtuous:OpenCrafterWhisper(crafter) clickedCrafter = crafter end
 function Virtuous:HasDesktopData() return true end
 function Virtuous:ProfessionStatus() return "Recipes recorded. Reload to synchronise." end
 function Virtuous:GetProfessionFilterOptions()
@@ -185,7 +190,8 @@ local function checkGeometry()
   for _, row in ipairs(page.detail.rows) do
     if row:IsVisible() then
       assert(row.character.justifyH == "LEFT" and row.discord.justifyH == "LEFT", "Provider columns must explicitly align left")
-      assertInside(row.character, row); assertInside(row.discord, row)
+      assertInside(row.character, row); assertInside(row.discord, row); assertInside(row.online, row)
+      assert(row.character:GetRight() <= row.discord:GetLeft() and row.discord:GetRight() <= row.online:GetLeft(), "Crafter, Discord and online columns must not overlap")
       assertInside(row, page.detail.viewport)
     end
   end
@@ -223,6 +229,10 @@ page.selectedRecipe = recipes[1]
 page.crafterPage = 0
 resize(608, 253)
 local normalCrafters = visibleRows(page.detail.rows)
+assert(page.detail.header.online.text == "ONLINE" and page.detail.rows[1].online.text == "On alt: Known Alt")
+assert(page.detail.rows[2].online.text == "Offline")
+page.detail.rows[1]:RunScript("OnClick")
+assert(clickedCrafter == providers[1], "Clicking the actual crafter row opens its presence-aware whisper action")
 assert(normalCrafters > 0 and page.detail.next.enabled)
 page.detail.next:RunScript("OnClick")
 assert(page.crafterPage == 1 and page.detail.rows[1].character.text == "Crafter " .. (normalCrafters + 1), "Provider pagination must use visible rows")

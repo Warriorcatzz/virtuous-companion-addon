@@ -121,6 +121,15 @@ roster transition or an incoming addon whisper confirms recovery. The original
 chat message remains visible. Bounded `guildWhisperStatus` fields record the
 latest failed target, protocol, packet type and time without packet contents.
 
+Crafter details show native guild presence separately from sync reachability.
+An offline crafter can show an online registered alt. Ownership comes from
+dated public character-name links generated from registered account ownership;
+equal Discord display names never establish an alt link. The optional G1 `c`
+dataset relays these links without changing the legacy Discord directory or
+including account identifiers. Empty/newer snapshots replace old associations.
+Clicking a crafter checks the native roster again and opens the whisper composer
+for that character or an online linked alt; it never sends a message itself.
+
 ## Verification
 
 `python scripts/test-windows.py` runs isolated Lua 5.1 clients with independent

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.8 - 2026-12-08
+
+- Show live online status beside each guild crafter, including an online registered alt.
+- Click a crafter to open a whisper to the available character, with presence checked again at click time.
+- Share dated character-owner links separately from the Discord directory, without exposing account identifiers.
+
 ## 0.13.7 - 2026-12-08
 
 - Preserve saved guild crafts while guild information loads at login and when a non-guild alt is active.

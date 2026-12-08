@@ -683,10 +683,14 @@ local function refreshProfessions()
     page.detail.next:SetEnabled(page.crafterPage + 1 < pages)
     for index, row in ipairs(page.detail.rows) do
       local crafter = index <= capacity and crafters[page.crafterPage * pageSize + index] or nil
+      row.entry = crafter
       row:SetShown(crafter ~= nil)
       if crafter then
         row.character:SetText(displayText(crafter.characterName) .. (crafter.isCurrentCharacter and " (you)" or ""))
         row.discord:SetText(displayText(crafter.discordName or "Discord name unavailable"))
+        local presence = Virtuous.GetCrafterPresence and Virtuous:GetCrafterPresence(crafter) or { state = "unknown" }
+        row.online:SetText(presence.state == "alt" and ("On alt: " .. displayText(presence.characterName)) or presence.state == "online" and "Online" or presence.state == "offline" and "Offline" or "Unknown")
+        row.online:SetTextColor(unpack(presence.whisperTarget and COLORS.green or COLORS.muted))
       end
     end
     return
@@ -772,6 +776,16 @@ local function layoutProfessionPage(page)
   page.visibleRows = math.min(#page.rows, math.max(0, math.floor((height - 141) / PROFESSION_ROW_HEIGHT)))
   for index, row in ipairs(page.rows) do row:SetShown(index <= page.visibleRows and row.entry ~= nil) end
   page.detail.visibleRows = math.min(#page.detail.rows, math.max(0, math.floor((height - 134) / PROFESSION_ROW_HEIGHT)))
+  local function crafterColumns(row)
+    local characterWidth, discordWidth = width * 0.38, width * 0.27
+    for _, column in ipairs({ { row.character, 8, characterWidth - 16 }, { row.discord, characterWidth + 8, discordWidth - 16 }, { row.online, characterWidth + discordWidth + 8, width - characterWidth - discordWidth - 16 } }) do
+      column[1]:ClearAllPoints()
+      column[1]:SetPoint("LEFT", row, "LEFT", column[2], 0)
+      column[1]:SetWidth(math.max(1, column[3]))
+    end
+  end
+  crafterColumns(page.detail.header)
+  for _, row in ipairs(page.detail.rows) do crafterColumns(row) end
 end
 
 local function createProfessionPage(page)
@@ -999,6 +1013,7 @@ local function createProfessionPage(page)
   detail.header.discord = professionText(detail.header, "DISCORD", "GameFontNormalSmall")
   detail.header.discord:SetPoint("LEFT", detail.header, "CENTER", 8, 0)
   detail.header.discord:SetPoint("RIGHT", -8, 0)
+  detail.header.online = professionText(detail.header, "ONLINE", "GameFontNormalSmall")
   detail.viewport = CreateFrame("Frame", nil, detail)
   detail.viewport:SetPoint("TOPLEFT", 0, -64)
   detail.viewport:SetPoint("BOTTOMRIGHT", 0, 26)
@@ -1009,11 +1024,30 @@ local function createProfessionPage(page)
   detail.rows = {}
   for index = 1, 12 do
     local row = stripedRow(detail.viewport, index)
-    row.character, row.discord = professionText(row, ""), professionText(row, "")
+    row.character, row.discord, row.online = professionText(row, ""), professionText(row, ""), professionText(row, "")
     row.character:SetPoint("LEFT", 8, 0)
     row.character:SetPoint("RIGHT", row, "CENTER", -8, 0)
     row.discord:SetPoint("LEFT", row, "CENTER", 8, 0)
     row.discord:SetPoint("RIGHT", -8, 0)
+    row:RegisterForClicks("LeftButtonUp")
+    row:SetScript("OnClick", function()
+      if row.entry and Virtuous.OpenCrafterWhisper then Virtuous:OpenCrafterWhisper(row.entry); refreshProfessions() end
+    end)
+    row:SetScript("OnEnter", function(self)
+      if not row.entry then return end
+      local presence = Virtuous.GetCrafterPresence and Virtuous:GetCrafterPresence(row.entry) or { state = "unknown" }
+      GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+      GameTooltip:SetText(displayText(row.entry.characterName))
+      if row.entry.discordName and row.entry.discordName ~= "" then GameTooltip:AddLine("Discord: " .. displayText(row.entry.discordName), 1, 1, 1, true) end
+      if presence.whisperTarget and not presence.isCurrentCharacter then
+        GameTooltip:AddLine("Click to whisper " .. displayText(presence.characterName) .. ".", 0.38, 0.78, 0.42, true)
+        if presence.state == "alt" then GameTooltip:AddLine("Online on a linked alternate character.", 0.72, 0.69, 0.62, true) end
+      else
+        GameTooltip:AddLine(presence.isCurrentCharacter and "This is your character." or presence.state == "unknown" and "Waiting for guild presence information." or "No linked character is currently online.", 0.72, 0.69, 0.62, true)
+      end
+      GameTooltip:Show()
+    end)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
     detail.rows[index] = row
   end
   pager(detail, detail, "crafterPage")

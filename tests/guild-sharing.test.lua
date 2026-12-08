@@ -78,7 +78,7 @@ end
 
 local function inbox(offset, team, title, directory)
   if not directory then
-    directory = { { wowName = "Publisher", discordName = "Guild Display", discordId = "PRIVATE_DISCORD_ID" } }
+    directory = { { wowName = "Publisher", discordName = "Guild Display", ownerCharacter = "Publisher", discordId = "PRIVATE_DISCORD_ID" } }
     for index = 1, 80 do directory[#directory + 1] = { wowName = "Character" .. index, discordName = "Guild member " .. index } end
   end
   return {
@@ -110,6 +110,8 @@ assert(db.lastSyncAt == nil and #db.tickets == 0 and #db.characters == 0 and not
 assert(db.cursor == nil and #db.outbox == 0, "Peers never change authentication, acknowledgements or actions")
 assert(not viewer.addon:HasDesktopData())
 assert(viewer.addon:VisibleDiscordRoster()[1].discordName == "Guild Display")
+assert(viewer.addon:VisibleDiscordRoster()[1].ownerCharacter == nil, "The legacy directory wire format stays unchanged")
+assert(viewer.addon:VisibleCharacterLinks()[1].ownerCharacter == "Publisher", "Addon-only members receive public owner links as a separate dated dataset")
 local raids = viewer.addon:VisibleRaids()
 assert(#raids == 1 and raids[1].guildShared and raids[1].teamName == "Team A")
 assert(raids[1].signups[1].characterName == "Raider" and not raids[1].signupCharacterId and not raids[1].mySignup)
@@ -305,4 +307,21 @@ legacy.env.UnitGUID = function() return "Player-9999-0064F93B" end
 legacy.env.C_Club.GetGuildClubId = function() return nil end
 legacy:event("PLAYER_GUILD_UPDATE")
 assert(not legacy.addon:HasDesktopData(), "A legacy desktop cache cannot follow another server")
-print("Guild sharing: version/hash negotiation, slow transfers, privacy, team merge, cancellation, relay and character access passed")
+-- Owner-link revocation must bootstrap independently when the legacy display
+-- directory is unchanged and the recipient missed the original announcement.
+clients, network, history = {}, {}, {}
+local ownerPublisher, ownerViewer = client("Publisher"), client("Viewer")
+ownerPublisher:login(inbox(-60, "Owner Team", nil, { { wowName = "Publisher", discordName = "Guild Display", ownerCharacter = "Publisher" } }))
+ownerViewer:login(); pump(45)
+assert(#ownerViewer.addon:VisibleCharacterLinks() == 1)
+local oldOwnerPackets = history
+clients, history = { ownerPublisher }, {}
+ownerPublisher.env.VirtuousDesktopInbox = inbox(-30, "Owner Team", nil, { { wowName = "Publisher", discordName = "Guild Display" } })
+ownerPublisher.addon:ConsumeDesktopInbox(); pump(45)
+clients = { ownerPublisher, ownerViewer }
+ownerViewer.addon:ResetGuildSharing(); ownerViewer.addon:StartGuildSharing(); pump(90)
+assert(#ownerViewer.addon:VisibleCharacterLinks() == 0, "Independent character-link discovery imports a newer empty replacement")
+for _, packet in ipairs(oldOwnerPackets) do ownerViewer:receive(packet) end
+pump(5)
+assert(#ownerViewer.addon:VisibleCharacterLinks() == 0, "Replayed older owner links cannot resurrect a revoked association")
+print("Guild sharing: version/hash negotiation, slow transfers, privacy, team merge, cancellation, relay, character access and owner-link revocation passed")
