@@ -6,6 +6,7 @@ ignore:
   - docs
   - data
   - README.md
+  - AGENTS.md
   - SavedVariables
   - WTF
   - VirtuousCompanion_Data
