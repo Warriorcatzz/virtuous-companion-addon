@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.9 - 2026-12-10
+
+- Ignore secret system messages before parsing whisper errors to prevent protected-string Lua failures.
+- Stop automatic sync retries when the client directly reports that the target is offline.
+- Attribute immediate player-not-found errors before the native send call returns.
+- Record the failure reason once while preserving character records, saved crafts and native chat messages.
+
 ## 0.13.8 - 2026-12-08
 
 - Show live online status beside each guild crafter, including an online registered alt.

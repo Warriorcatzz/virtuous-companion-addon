@@ -503,7 +503,25 @@ function Virtuous:GuildPeerOnline(sender)
   return member ~= nil and member.online == true and not unreachablePeers[identity]
 end
 
+local function unavailablePeer(identity, attempt, target, reason)
+  if not identity or not attempt or unreachablePeers[identity] then return end
+  unreachablePeers[identity], whisperAttempts[identity] = true, nil
+  local diagnostic = VirtuousAddonDB.guildWhisperStatus or {}
+  VirtuousAddonDB.guildWhisperStatus = diagnostic
+  diagnostic.unavailableCount = math.min(1000000, (tonumber(diagnostic.unavailableCount) or 0) + 1)
+  diagnostic.lastUnavailableAt, diagnostic.lastUnavailableTarget = time(), target:sub(1, 160)
+  diagnostic.lastUnavailableProtocol, diagnostic.lastUnavailableType = attempt.prefix, attempt.kind
+  diagnostic.lastUnavailableReason = reason
+  if clock() - lastPeerRefreshAt >= 5 then
+    lastPeerRefreshAt = clock()
+    if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() elseif GuildRoster then GuildRoster() end
+  end
+end
+
 function Virtuous:GuildWhisperUnavailable(message)
+  -- Secret chat strings retain their type but cannot be inspected by addons.
+  -- Unreadable messages provide no evidence that a particular peer is offline.
+  if issecretvalue and issecretvalue(message) then return end
   local template = ERR_CHAT_PLAYER_NOT_FOUND_S
   if type(message) ~= "string" or type(template) ~= "string" then return end
   local first, last = template:find("%s", 1, true)
@@ -514,16 +532,7 @@ function Virtuous:GuildWhisperUnavailable(message)
   local identity = guildSender(target)
   local attempt = identity and whisperAttempts[identity]
   if not attempt or clock() - attempt.at > 5 then return end
-  unreachablePeers[identity], whisperAttempts[identity] = true, nil
-  local diagnostic = VirtuousAddonDB.guildWhisperStatus or {}
-  VirtuousAddonDB.guildWhisperStatus = diagnostic
-  diagnostic.unavailableCount = math.min(1000000, (tonumber(diagnostic.unavailableCount) or 0) + 1)
-  diagnostic.lastUnavailableAt, diagnostic.lastUnavailableTarget = time(), target:sub(1, 160)
-  diagnostic.lastUnavailableProtocol, diagnostic.lastUnavailableType = attempt.prefix, attempt.kind
-  if clock() - lastPeerRefreshAt >= 5 then
-    lastPeerRefreshAt = clock()
-    if C_GuildInfo and C_GuildInfo.GuildRoster then C_GuildInfo.GuildRoster() elseif GuildRoster then GuildRoster() end
-  end
+  unavailablePeer(identity, attempt, target, "player_not_found")
 end
 
 -- GUIDs come exclusively from the live native guild roster. Desktop character
@@ -568,13 +577,21 @@ function Virtuous:TryGuildAddonSend(prefix, message, channel, target)
   if channel ~= "GUILD" and (channel ~= "WHISPER" or not self:GuildPeerOnline(target)) then return false end
   local fn = C_ChatInfo and C_ChatInfo.SendAddonMessage or SendAddonMessage
   if not fn then return false end
+  local identity, attempt
+  if channel == "WHISPER" then
+    identity = guildSender(target)
+    attempt = { at = clock(), prefix = prefix, kind = message:sub(1, 1) }
+    -- The native sender can raise a system error before returning.
+    whisperAttempts[identity] = attempt
+  end
   local ok, result = pcall(fn, prefix, message, channel, target)
   -- Failed attempts also consume a slot: never spin on Blizzard throttling.
   lastAddonSend = clock()
-  if channel == "WHISPER" then
-    whisperAttempts[guildSender(target)] = { at = clock(), prefix = prefix, kind = message:sub(1, 1) }
+  local offline = Enum and Enum.SendAddonMessageResult and Enum.SendAddonMessageResult.TargetOffline
+  if identity and ok and offline ~= nil and result == offline then
+    unavailablePeer(identity, attempt, target, "target_offline")
   end
-  return ok and (result == nil or result == true or result == 0)
+  return ok and (result == nil or result == true or result == 0) and not (identity and unreachablePeers[identity])
 end
 
 local function records()

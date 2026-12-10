@@ -116,10 +116,15 @@ and rejection counters for troubleshooting; they produce no background chat.
 
 Offline members retain their recorded crafts, but profession and action
 transfers require an online peer. A matching native player-not-found error
-blocks further automatic whispers to that peer until an offline-to-online
-roster transition or an incoming addon whisper confirms recovery. The original
+or a direct `TargetOffline` send result blocks further automatic whispers to
+that peer until an offline-to-online roster transition or an incoming addon
+whisper confirms recovery. The original
 chat message remains visible. Bounded `guildWhisperStatus` fields record the
-latest failed target, protocol, packet type and time without packet contents.
+latest failed target, protocol, packet type, reason and time without packet
+contents.
+The attempt is recorded before calling the native sender so an immediate error
+is attributed correctly; duplicate event/return failures count as one attempt.
+Secret system messages are ignored without parsing or changing peer reachability.
 
 Crafter details show native guild presence separately from sync reachability.
 An offline crafter can show an online registered alt. Ownership comes from
