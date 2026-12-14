@@ -1,6 +1,7 @@
 local member, scoped, skillRank, listReady = true, true, 225, true
 UnitName = function() return "Current Crafter", "Realm" end
 UnitGUID = function() return "Player-6941-CURRENT" end
+time = function() return 1797200000 end
 GetProfessions = function() if listReady then return 1, nil, 3 end end
 GetProfessionInfo = function(index)
   if index == 1 then return "Tailoring", nil, skillRank, 300, 1, 0, 197 end

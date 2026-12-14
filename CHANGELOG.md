@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.10 - 2026-12-14
+
+- Sync native profession skill levels independently of recipe catalogue scans.
+- Preserve the real observation time and record explicit unlearning without treating missing game data as a removal.
+
 ## 0.13.9 - 2026-12-10
 
 - Ignore secret system messages before parsing whisper errors to prevent protected-string Lua failures.

@@ -123,6 +123,33 @@ local function storeSnapshot(profession, recipes, removed, coverage, checkpoint)
   return true
 end
 
+-- Skill observations do not depend on recipe coverage. In particular, a new
+-- client build may invalidate a recipe catalogue while GetProfessionInfo still
+-- supplies the character's actual current rank. Keep those clocks independent.
+local function skillObservation(who, profession, previous, removed)
+  local content = table.concat({ who.guid, who.name or "", who.realm or "", tostring(profession.id),
+    profession.name, tostring(profession.rank), tostring(profession.maxRank), removed and "removed" or "learned" }, "\031")
+  local prefix = "skill:" .. fingerprint(content) .. ":"
+  local previousAt = tonumber(previous and previous.observedAt) or 0
+  if previousAt > 0 and type(previous.observationId) == "string" and previous.observationId:sub(1, #prefix) == prefix then return previous end
+  -- Older clients used recipe timestamps for skill metadata too. Preserve
+  -- ordering against those migration sources without changing recipe dates.
+  local native = VirtuousAddonDB.professionScans and VirtuousAddonDB.professionScans[who.guid]
+  local positive = VirtuousAddonDB.professionPeerScans and VirtuousAddonDB.professionPeerScans[who.guid]
+  local nativeAt = tonumber(native and native[tostring(profession.id)] and native[tostring(profession.id)].scannedAt) or 0
+  local positiveAt = tonumber(positive and positive[tostring(profession.id)] and positive[tostring(profession.id)].scannedAt) or 0
+  local observedAt = math.max(time(), previousAt + 1, nativeAt + 1, positiveAt + 1)
+  return { id = profession.id, name = profession.name, rank = profession.rank, maxRank = profession.maxRank,
+    removed = removed or nil, observedAt = observedAt, observationId = prefix .. tostring(observedAt) }
+end
+local function activeProfessions(professions)
+  local active = {}
+  for _, profession in ipairs(professions or {}) do
+    if not profession.removed and (tonumber(profession.rank) or 0) > 0 then active[#active + 1] = profession end
+  end
+  return active
+end
+
 function Virtuous:CaptureProfessionList(allowEmpty)
   if not VirtuousAddonDB or not GetProfessions or not GetProfessionInfo then return nil end
   if self.IsGuildMember and not self:IsGuildMember() then return nil end
@@ -130,16 +157,29 @@ function Virtuous:CaptureProfessionList(allowEmpty)
   if not who.guid then return nil end
   for _, index in pairs({ GetProfessions() }) do
     local name, _, rank, maxRank, _, _, skillLine = GetProfessionInfo(index)
-    if type(skillLine) == "number" and skillLine > 0 and text(name) ~= "" then
-      list[#list + 1] = { id = skillLine, name = name, rank = rank or 0, maxRank = maxRank or 0 }
+    if type(skillLine) == "number" and skillLine > 0 and text(name) ~= "" and type(rank) == "number" and rank > 0
+      and type(maxRank) == "number" and maxRank >= rank then
+      list[#list + 1] = { id = skillLine, name = name, rank = rank, maxRank = maxRank }
     end
   end
   table.sort(list, function(a, b) return a.id < b.id end)
   local profiles = VirtuousAddonDB.professionProfiles
   -- The native skill list can be empty during login/data-source changes. Only
   -- an explicit unlearn event may clear a previously populated profile.
-  if #list == 0 and not allowEmpty and profiles[who.guid] then return profiles[who.guid].professions, false end
-  if profiles[who.guid] or count(profiles) < MAX_CHARACTERS then profiles[who.guid] = { character = who, professions = list } end
+  local previous = profiles[who.guid]
+  if #list == 0 and not allowEmpty and previous then return activeProfessions(previous.professions), false end
+  local observations = {}
+  -- Missing native rows are loading/absence, never proof that a skill was
+  -- unlearned. Retain the last observation until an explicit abandon event.
+  for _, profession in ipairs(previous and previous.professions or {}) do observations[profession.id] = profession end
+  for index, profession in ipairs(list) do
+    list[index] = skillObservation(who, profession, observations[profession.id])
+    observations[profession.id] = list[index]
+  end
+  local stored = {}
+  for _, profession in pairs(observations) do stored[#stored + 1] = profession end
+  table.sort(stored, function(a, b) return a.id < b.id end)
+  if previous or count(profiles) < MAX_CHARACTERS then profiles[who.guid] = { character = who, professions = stored } end
   return list, true
 end
 
@@ -150,7 +190,7 @@ function Virtuous:GetCharacterProfessions()
   local mine = who.guid and VirtuousAddonDB.professionScans[who.guid] or {}
   local peerMine = who.guid and VirtuousAddonDB.professionPeerScans[who.guid] or {}
   local profile = who.guid and VirtuousAddonDB.professionProfiles[who.guid]
-  local professions = self:CaptureProfessionList() or (profile and profile.professions) or {}
+  local professions = self:CaptureProfessionList() or activeProfessions(profile and profile.professions)
   for _, profession in ipairs(professions) do
     local row = { id = profession.id, name = profession.name, rank = profession.rank, maxRank = profession.maxRank, knownRecipeCount = 0 }
     local scan, peer = mine[tostring(profession.id)], peerMine[tostring(profession.id)]
@@ -423,6 +463,20 @@ function Virtuous:ProfessionUnlearned(skillLine)
   if not previous then previous = who.guid and VirtuousAddonDB.professionPeerScans[who.guid] and VirtuousAddonDB.professionPeerScans[who.guid][tostring(skillLine)] end
   if previous then storeSnapshot({ id = previous.profession.id, name = previous.profession.name, rank = 0, maxRank = 0 }, {}, true) end
   self:CaptureProfessionList(true)
+  local profile = who.guid and VirtuousAddonDB.professionProfiles[who.guid]
+  if profile then
+    local found
+    for index, profession in ipairs(profile.professions) do
+      if profession.id == skillLine then
+        profile.professions[index] = skillObservation(who, { id = skillLine, name = profession.name, rank = 0, maxRank = 0 }, profession, true)
+        found = true; break
+      end
+    end
+    if not found and previous then
+      profile.professions[#profile.professions + 1] = skillObservation(who, { id = skillLine, name = previous.profession.name, rank = 0, maxRank = 0 }, nil, true)
+      table.sort(profile.professions, function(a, b) return a.id < b.id end)
+    end
+  end
   setStatus("unlearned", "Unlearned profession recorded. Reload to synchronise.", { professionId = skillLine })
 end
 
