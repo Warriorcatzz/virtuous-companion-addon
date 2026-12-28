@@ -666,6 +666,9 @@ local function clearRecruitment()
   page.copy:SetEnabled(false)
   if page.createMacro then page.createMacro:SetEnabled(false) end
   if page.destination then page.destination:SetEnabled(false) end
+  if page.teamSelector then page.teamSelector:SetEnabled(false) end
+  if page.content then page.content:Hide() end
+  if page.empty then page.empty:Hide() end
 end
 
 local function refreshRecruitment()
@@ -674,6 +677,27 @@ local function refreshRecruitment()
   if not Virtuous.CanViewRecruitment or not Virtuous:CanViewRecruitment() then clearRecruitment(); return end
   if not page:IsShown() then return end
   local teams, unavailable = Virtuous:RecruitmentTeams()
+  local hasTeams = #teams > 0
+  page.content:SetShown(hasTeams)
+  page.empty:SetShown(not hasTeams)
+  page.preview:SetShown(hasTeams)
+  page.actions:SetShown(hasTeams)
+  page.teamSelector:SetEnabled(hasTeams)
+  page.destination:SetEnabled(hasTeams)
+  if not hasTeams then
+    local snapshot = VirtuousAddonDB.officerTools.recruitment
+    local missing = type(snapshot) ~= "table"
+    page.emptyHeading:SetText(missing and "Recruitment is waiting for sync"
+      or (unavailable and "Recruitment could not be loaded" or "No active recruitment"))
+    page.emptyMessage:SetText(missing and "The website has not supplied recruitment text yet. Keep the Companion running; reload after it syncs."
+      or displayText(unavailable or "No active raid teams are available for recruitment. Changes appear after the Companion syncs."))
+    page.macroText, page.actionMessage = "", nil
+    page.text:SetText("")
+    page.text:ClearFocus()
+    page.copy:SetEnabled(false)
+    page.createMacro:SetEnabled(false)
+    return
+  end
   local preferences = Virtuous:RecruitmentPreferences()
   if not page.teamId and preferences then
     page.teamId, page.macroIndex = preferences.teamId, preferences.macroIndex
@@ -681,12 +705,9 @@ local function refreshRecruitment()
   local selected = page.teamId and 0 or 1
   for index, team in ipairs(teams) do if team.id == page.teamId then selected = index; break end end
   local team = teams[selected]
-  if not team or team.id ~= page.teamId then page.macroIndex = 1 end
+  if team and team.id ~= page.teamId then page.macroIndex = 1 end
   page.teamId = team and team.id or page.teamId
-  page.teamName:SetText(team and displayText(team.name) or (#teams > 0 and "Select an available team" or "No active raid teams"))
-  page.teamCounter:SetText(string.format("%d / %d", team and selected or 0, #teams))
-  page.teamPrevious:SetEnabled(selected > 1)
-  page.teamNext:SetEnabled(selected < #teams)
+  page.teamSelector.label:SetText(team and displayText(team.name) or "Choose a team")
   local macros = team and team.macros or {}
   page.macroIndex = math.max(1, page.macroIndex or 1)
   if team then Virtuous:SelectRecruitment(team.id, page.macroIndex) end
@@ -694,38 +715,182 @@ local function refreshRecruitment()
   if text ~= page.macroText then page.actionMessage = nil end
   page.macroText = text
   if page.text:GetText() ~= text then page.text:SetText(text); page.text:ClearFocus() end
-  page.count:SetText(string.format("%d / 255 bytes including command", #text))
+  page.count:SetText(string.format("%d / 255 bytes", #text))
+  page.macroPager:SetShown(#macros > 1 or (#macros > 0 and page.macroIndex > #macros))
   page.macroCounter:SetText(macros[page.macroIndex] and string.format("Message %d / %d", page.macroIndex, #macros)
-    or (#macros > 0 and "Select an available message" or "No message available"))
+    or (#macros > 0 and "Message removed" or "No message available"))
   page.macroPrevious:SetEnabled(page.macroIndex > 1)
   page.macroNext:SetEnabled(page.macroIndex < #macros)
   page.copy:SetEnabled(text ~= "")
-  if page.destination then
-    page.destination:SetEnabled(true)
-    page.destination:SetText("Post to: " .. displayText(Virtuous:RecruitmentDestination().label) .. " v")
-  end
-  if page.createMacro then
-    page.createMacro:SetEnabled(text ~= "" and not (InCombatLockdown and InCombatLockdown()))
-    page.createMacro:SetText(Virtuous:RecruitmentMacroIndex() and "Pick up macro" or "Create macro")
-  end
-  page.message:SetText(displayText(page.actionMessage or (text ~= "" and "VRecruit follows this team/message and destination. Each press posts once using the latest synced text."
-    or reason or team and team.unavailableReason or unavailable or "No active recruitment needs for this team.")))
+  page.destination.label:SetText(displayText(Virtuous:RecruitmentDestination().label))
+  page.createMacro:SetEnabled(text ~= "" and not (InCombatLockdown and InCombatLockdown()))
+  page.createMacro:SetText(Virtuous:RecruitmentMacroIndex() and "Pick up macro" or "Create macro")
+  page.previewPlaceholder:SetShown(text == "")
+  page.previewPlaceholder:SetText(displayText(reason or team and team.unavailableReason or "Choose an available recruitment message."))
+  page.message:SetText(displayText(page.actionMessage or "VRecruit uses the latest synced text. Each macro press posts once."))
 end
 
-local function stepRecruitmentTeam(offset)
+local function chooseRecruitmentTeam(teamId)
   if not Virtuous.CanViewRecruitment or not Virtuous:CanViewRecruitment() then clearRecruitment(); return end
-  local page, teams = window.pages.recruitment, Virtuous:RecruitmentTeams()
-  local selected
-  for index, team in ipairs(teams) do
-    if team.id == page.teamId then
-      selected = index
-      break
-    end
-  end
-  local nextTeam = teams[(selected or 0) + offset]
-  if nextTeam then page.teamId, page.macroIndex = nextTeam.id, 1 end
+  if not Virtuous:SelectRecruitment(teamId, 1) then return end
+  local page = window.pages.recruitment
+  page.teamId, page.macroIndex = teamId, 1
   page.actionMessage = nil
   refreshRecruitment()
+end
+
+local function recruitmentSelector(parent, caption, onClick)
+  local control = CreateFrame("Button", nil, parent, "BackdropTemplate")
+  control:SetHeight(24)
+  applyInset(control, COLORS.background)
+  control:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+  control.label = label(control, caption, 0, 0, "GameFontHighlightSmall")
+  control.label:ClearAllPoints()
+  control.label:SetPoint("LEFT", 9, 0)
+  control.label:SetPoint("RIGHT", -25, 0)
+  control.label:SetJustifyH("LEFT")
+  control.label:SetWordWrap(false)
+  local arrow = label(control, "v", 0, 0, "GameFontNormalSmall")
+  arrow:ClearAllPoints()
+  arrow:SetPoint("RIGHT", -8, 0)
+  control:SetScript("OnClick", onClick)
+  return control
+end
+
+local function recruitmentTextButton(parent, caption, width, onClick)
+  local control = CreateFrame("Button", nil, parent, "BackdropTemplate")
+  control:SetSize(width, 24)
+  applyInset(control, COLORS.background)
+  control:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+  local text = label(control, caption, 0, 0, "GameFontHighlightSmall")
+  text:ClearAllPoints()
+  text:SetAllPoints()
+  text:SetJustifyH("CENTER")
+  control:SetScript("OnClick", onClick)
+  return control
+end
+
+local function createRecruitmentPage(page)
+  label(page, "Recruitment", 16, -7, "GameFontNormalLarge")
+  local introduction = label(page, "Post the latest recruitment message with one macro press.", 16, -30, "GameFontHighlightSmall")
+  introduction:SetTextColor(unpack(COLORS.muted))
+  page.panel = CreateFrame("Frame", nil, page, "BackdropTemplate")
+  page.panel:SetPoint("TOPLEFT", 16, -48)
+  page.panel:SetPoint("TOPRIGHT", -16, -48)
+  page.panel:SetHeight(246)
+  applyInset(page.panel)
+  page.content = CreateFrame("Frame", nil, page.panel)
+  page.content:SetAllPoints()
+  page.empty = CreateFrame("Frame", nil, page.panel)
+  page.empty:SetAllPoints()
+  page.emptyHeading = label(page.empty, "", 24, -48, "GameFontNormalLarge")
+  page.emptyHeading:SetPoint("TOPRIGHT", -24, -48)
+  page.emptyHeading:SetJustifyH("LEFT")
+  page.emptyMessage = label(page.empty, "", 24, -80, "GameFontHighlight")
+  page.emptyMessage:SetPoint("TOPRIGHT", -24, -80)
+  page.emptyMessage:SetJustifyH("LEFT")
+  page.emptyMessage:SetTextColor(unpack(COLORS.muted))
+
+  page.selectors = CreateFrame("Frame", nil, page.content)
+  page.selectors:SetPoint("TOPLEFT", 14, -12)
+  page.selectors:SetPoint("TOPRIGHT", -14, -12)
+  page.selectors:SetHeight(44)
+  label(page.selectors, "Raid team", 0, 0, "GameFontNormalSmall")
+  local destinationCaption = label(page.selectors, "Post to", 0, 0, "GameFontNormalSmall")
+  destinationCaption:ClearAllPoints()
+  destinationCaption:SetPoint("TOPLEFT", page.selectors, "TOP", 6, 0)
+  page.teamSelector = recruitmentSelector(page.selectors, "Choose a team", function(control)
+    if not Virtuous:CanViewRecruitment() or not MenuUtil or not MenuUtil.CreateContextMenu then return end
+    MenuUtil.CreateContextMenu(control, function(_, rootDescription)
+      for _, team in ipairs(Virtuous:RecruitmentTeams()) do
+        rootDescription:CreateRadio(displayText(team.name), function() return page.teamId == team.id end,
+          function() chooseRecruitmentTeam(team.id) end)
+      end
+    end)
+  end)
+  page.teamSelector:SetPoint("TOPLEFT", 0, -18)
+  page.teamSelector:SetPoint("TOPRIGHT", page.selectors, "TOP", -6, -18)
+  page.destination = recruitmentSelector(page.selectors, "General", function(control)
+    if not Virtuous:CanViewRecruitment() or not MenuUtil or not MenuUtil.CreateContextMenu then return end
+    MenuUtil.CreateContextMenu(control, function(_, rootDescription)
+      for _, target in ipairs(Virtuous:RecruitmentDestinations()) do
+        rootDescription:CreateRadio(displayText(target.label), function()
+          local current = Virtuous:RecruitmentDestination()
+          return target.kind == current.kind and target.id == current.id and target.chatType == current.chatType
+        end, function()
+          Virtuous:SetRecruitmentDestination(target)
+          page.actionMessage = nil
+          refreshRecruitment()
+        end)
+      end
+    end)
+  end)
+  page.destination:SetPoint("TOPLEFT", page.selectors, "TOP", 6, -18)
+  page.destination:SetPoint("TOPRIGHT", 0, -18)
+
+  label(page.content, "Recruitment message", 14, -68, "GameFontNormalSmall")
+  page.macroPager = CreateFrame("Frame", nil, page.content)
+  page.macroPager:SetPoint("TOPRIGHT", -14, -60)
+  page.macroPager:SetSize(174, 22)
+  page.macroPrevious = recruitmentTextButton(page.macroPager, "<", 26, function()
+    page.actionMessage = nil; page.macroIndex = math.max(1, (page.macroIndex or 1) - 1); refreshRecruitment()
+  end)
+  page.macroPrevious:SetPoint("LEFT", 0, 0)
+  page.macroNext = recruitmentTextButton(page.macroPager, ">", 26, function()
+    page.actionMessage = nil; page.macroIndex = (page.macroIndex or 1) + 1; refreshRecruitment()
+  end)
+  page.macroNext:SetPoint("RIGHT", 0, 0)
+  page.macroCounter = label(page.macroPager, "", 0, 0, "GameFontHighlightSmall")
+  page.macroCounter:ClearAllPoints()
+  page.macroCounter:SetPoint("CENTER", 0, 0)
+  page.preview = CreateFrame("Frame", nil, page.content, "BackdropTemplate")
+  page.preview:SetPoint("TOPLEFT", 14, -90)
+  page.preview:SetPoint("TOPRIGHT", -14, -90)
+  page.preview:SetHeight(72)
+  applyInset(page.preview, COLORS.background)
+  page.text = CreateFrame("EditBox", nil, page.preview)
+  page.text:SetPoint("TOPLEFT", 10, -10)
+  page.text:SetPoint("BOTTOMRIGHT", -10, 10)
+  page.text:SetFontObject("ChatFontNormal")
+  page.text:SetMultiLine(true)
+  page.text:SetAutoFocus(false)
+  page.text:SetScript("OnTextChanged", function(self, userInput) if userInput then self:SetText(page.macroText or ""); self:HighlightText() end end)
+  page.text:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
+  page.text:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+  page.text:SetScript("OnHide", function(self) self:ClearFocus() end)
+  page.previewPlaceholder = label(page.preview, "", 10, -12, "GameFontHighlightSmall")
+  page.previewPlaceholder:SetPoint("TOPRIGHT", -10, -12)
+  page.previewPlaceholder:SetJustifyH("LEFT")
+  page.previewPlaceholder:SetTextColor(unpack(COLORS.muted))
+  page.count = label(page.content, "", 0, 0, "GameFontHighlightSmall")
+  page.count:ClearAllPoints()
+  page.count:SetPoint("TOPRIGHT", -14, -170)
+  page.count:SetTextColor(unpack(COLORS.muted))
+  page.actions = CreateFrame("Frame", nil, page.content)
+  page.actions:SetPoint("TOPLEFT", 14, -192)
+  page.actions:SetPoint("TOPRIGHT", -14, -192)
+  page.actions:SetHeight(24)
+  page.createMacro = button(page.actions, "Create macro", 132, function()
+    local index, reason = Virtuous:CreateRecruitmentMacro()
+    if index and PickupMacro then
+      PickupMacro(index)
+      page.actionMessage = "Drag VRecruit to your action bar. It stays current after each Companion sync."
+    else
+      page.actionMessage = reason
+    end
+    refreshRecruitment()
+  end)
+  page.createMacro:SetPoint("TOPLEFT", 0, 0)
+  page.copy = recruitmentTextButton(page.actions, "Select text", 112, function()
+    if not Virtuous:CanViewRecruitment() then clearRecruitment(); return end
+    if page.macroText and page.macroText ~= "" then page.text:SetFocus(); page.text:HighlightText() end
+  end)
+  page.copy:SetPoint("TOPLEFT", 144, 0)
+  page.message = label(page.content, "", 14, -228, "GameFontHighlightSmall")
+  page.message:SetPoint("TOPRIGHT", -14, -228)
+  page.message:SetJustifyH("LEFT")
+  page.message:SetTextColor(unpack(COLORS.muted))
+  page.macroIndex = 1
 end
 
 local function refreshProfessions()
@@ -1350,78 +1515,7 @@ function Virtuous:CreateWindow()
     window.pages[name] = page
   end
 
-  local recruitment = window.pages.recruitment
-  label(recruitment, "Recruitment", 16, -7, "GameFontNormalLarge")
-  label(recruitment, "Choose a destination and team. Create the macro, then drag it to your action bar.", 16, -30, "GameFontHighlightSmall")
-  recruitment.teamName = label(recruitment, "", 16, -62, "GameFontNormalLarge")
-  recruitment.teamName:SetWidth(430)
-  recruitment.teamName:SetJustifyH("LEFT")
-  recruitment.teamPrevious = button(recruitment, "Prev", 54, function() stepRecruitmentTeam(-1) end)
-  recruitment.teamPrevious:SetPoint("TOPRIGHT", -126, -54)
-  recruitment.teamNext = button(recruitment, "Next", 54, function() stepRecruitmentTeam(1) end)
-  recruitment.teamNext:SetPoint("TOPRIGHT", -16, -54)
-  recruitment.teamCounter = label(recruitment, "", 0, 0, "GameFontNormalSmall")
-  recruitment.teamCounter:ClearAllPoints()
-  recruitment.teamCounter:SetPoint("TOPRIGHT", -76, -61)
-  recruitment.macroCounter = label(recruitment, "", 16, -94, "GameFontHighlightSmall")
-  recruitment.macroPrevious = button(recruitment, "Prev", 54, function() recruitment.actionMessage = nil; recruitment.macroIndex = math.max(1, (recruitment.macroIndex or 1) - 1); refreshRecruitment() end)
-  recruitment.macroPrevious:SetPoint("TOPRIGHT", -76, -84)
-  recruitment.macroNext = button(recruitment, "Next", 54, function() recruitment.actionMessage = nil; recruitment.macroIndex = (recruitment.macroIndex or 1) + 1; refreshRecruitment() end)
-  recruitment.macroNext:SetPoint("TOPRIGHT", -16, -84)
-  recruitment.destination = button(recruitment, "Post to: General v", 440, function(control)
-    if not Virtuous:CanViewRecruitment() or not MenuUtil or not MenuUtil.CreateContextMenu then return end
-    MenuUtil.CreateContextMenu(control, function(_, rootDescription)
-      for _, target in ipairs(Virtuous:RecruitmentDestinations()) do
-        rootDescription:CreateRadio(displayText(target.label), function()
-          local current = Virtuous:RecruitmentDestination()
-          return target.kind == current.kind and target.id == current.id and target.chatType == current.chatType
-        end, function()
-          Virtuous:SetRecruitmentDestination(target)
-          recruitment.actionMessage = nil
-          refreshRecruitment()
-        end)
-      end
-    end)
-  end)
-  recruitment.destination:SetPoint("TOPLEFT", 16, -116)
-  local inset = CreateFrame("Frame", nil, recruitment, "BackdropTemplate")
-  inset:SetPoint("TOPLEFT", 16, -150)
-  inset:SetPoint("TOPRIGHT", -16, -150)
-  inset:SetHeight(86)
-  applyInset(inset)
-  recruitment.text = CreateFrame("EditBox", nil, inset)
-  recruitment.text:SetPoint("TOPLEFT", 10, -10)
-  recruitment.text:SetPoint("BOTTOMRIGHT", -10, 10)
-  recruitment.text:SetFontObject("ChatFontNormal")
-  recruitment.text:SetMultiLine(true)
-  recruitment.text:SetAutoFocus(false)
-  recruitment.text:SetScript("OnTextChanged", function(self, userInput) if userInput then self:SetText(recruitment.macroText or ""); self:HighlightText() end end)
-  recruitment.text:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
-  recruitment.text:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-  recruitment.text:SetScript("OnHide", function(self) self:ClearFocus() end)
-  recruitment.copy = button(recruitment, "Select text", 112, function()
-    if not Virtuous:CanViewRecruitment() then clearRecruitment(); return end
-    if recruitment.macroText and recruitment.macroText ~= "" then recruitment.text:SetFocus(); recruitment.text:HighlightText() end
-  end)
-  recruitment.copy:SetPoint("TOPLEFT", 16, -253)
-  recruitment.count = label(recruitment, "", 144, -262, "GameFontHighlightSmall")
-  recruitment.count:SetTextColor(unpack(COLORS.muted))
-  recruitment.createMacro = button(recruitment, "Create macro", 132, function()
-    local index, reason = Virtuous:CreateRecruitmentMacro()
-    if index and PickupMacro then
-      PickupMacro(index)
-      recruitment.actionMessage = "Drag VRecruit to your action bar. It uses the latest synced text whenever you press it."
-    else
-      recruitment.actionMessage = reason
-    end
-    refreshRecruitment()
-  end)
-  recruitment.createMacro:SetPoint("TOPLEFT", 16, -286)
-  recruitment.message = label(recruitment, "", 164, -288, "GameFontHighlightSmall")
-  recruitment.message:SetWidth(480)
-  recruitment.message:SetJustifyH("LEFT")
-  recruitment.message:SetTextColor(unpack(COLORS.muted))
-  recruitment.macroIndex = 1
+  createRecruitmentPage(window.pages.recruitment)
 
   local officer = window.pages.officer
   label(officer, "Guild ranks", 16, -7, "GameFontNormalLarge")

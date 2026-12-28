@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.13 - 2026-12-28
+
+- Rebuild Recruitment as a compact panel with matching team and destination selectors, a readable preview and grouped macro/copy actions.
+- Hide unnecessary message paging and show a clear waiting-for-sync state instead of an empty form claiming no raid teams exist.
+- Preserve the selected team, message, destination and officer-only posting checks across sync changes.
+
 ## 0.13.12 - 2026-12-28
 
 - Default recruitment to General using its live channel identity, regardless of channel ordering or client language.
