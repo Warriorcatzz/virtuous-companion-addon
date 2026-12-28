@@ -9,6 +9,7 @@ local companionHostWasShown
 local hostReplaced = false
 local activePage = "tickets"
 local lastMemberPage = "tickets"
+local lastOfficerPage = "officer"
 local ticketMode = "materials"
 local ticketView = "overview"
 local selectedTicket = nil
@@ -37,8 +38,7 @@ end
 
 local TAB_DATA = {
   companion = { label = "Tickets, raid signups and professions", icon = "Interface\\Icons\\Achievement_GuildPerk_EverybodysFriend" },
-  officer = { label = "Guild ranks", icon = "Interface\\Icons\\INV_Misc_GroupLooking" },
-  recruitment = { label = "Recruitment", icon = "Interface\\Icons\\INV_Misc_Note_01" },
+  officer = { label = "Officer tools: Guild ranks and recruitment", icon = "Interface\\Icons\\INV_Misc_GroupLooking" },
 }
 
 local function isOfficerPage(name)
@@ -159,17 +159,28 @@ end
 local function setTabState()
   if not window then return end
   local companionShown = window:IsShown()
+  local officerPage = isOfficerPage(activePage)
+  local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
+  local authorized = desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true
   for name, tab in pairs(window.tabs) do
-    tab:SetChecked(companionShown and (name == "companion" and not isOfficerPage(activePage) or name == activePage))
+    tab:SetChecked(companionShown and (name == "companion" and not officerPage or name == "officer" and officerPage and authorized))
   end
   if window.memberNavigation then
-    window.memberNavigation:SetShown(not isOfficerPage(activePage))
-    local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
+    window.memberNavigation:SetShown(companionShown and not officerPage)
     for name, control in pairs(window.memberButtons) do
       local selected = name == activePage
       local available = name ~= "tickets" or memberActionsAvailable()
       control:SetEnabled(not selected and available)
       if control.VirtuousNavText then control.VirtuousNavText:SetTextColor(unpack(selected and COLORS.gold or (available and { 0.88, 0.87, 0.83 } or COLORS.muted))) end
+      if control.VirtuousNavLine then control.VirtuousNavLine:SetShown(selected) end
+    end
+  end
+  if window.officerNavigation then
+    window.officerNavigation:SetShown(companionShown and officerPage and authorized)
+    for name, control in pairs(window.officerButtons) do
+      local selected = name == activePage
+      control:SetEnabled(authorized and not selected)
+      if control.VirtuousNavText then control.VirtuousNavText:SetTextColor(unpack(selected and COLORS.gold or { 0.88, 0.87, 0.83 })) end
       if control.VirtuousNavLine then control.VirtuousNavLine:SetShown(selected) end
     end
   end
@@ -213,7 +224,6 @@ local function refreshSideTabVisibility()
   local authorized = desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true
   window.tabs.companion:SetShown(not hiddenByPopup)
   window.tabs.officer:SetShown(not hiddenByPopup and authorized)
-  if window.tabs.recruitment then window.tabs.recruitment:SetShown(not hiddenByPopup and authorized) end
   anchorTabs(guildFrameRoot)
 end
 
@@ -343,7 +353,7 @@ local function showPage(name)
   if isOfficerPage(name) and not (desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true) then name = lastMemberPage end
   if not memberActionsAvailable() and name == "tickets" then name = "raids" end
   activePage = name
-  if not isOfficerPage(name) then lastMemberPage = name end
+  if isOfficerPage(name) then lastOfficerPage = name else lastMemberPage = name end
   for pageName, page in pairs(window.pages) do page:SetShown(pageName == name) end
   replaceNativeHost()
   window:Show()
@@ -355,6 +365,30 @@ local function showPage(name)
     if name == "officer" then requestGuildRoster() end
     Virtuous:Refresh()
   end
+end
+
+local function showOfficerPage()
+  showPage(lastOfficerPage)
+end
+
+local function createPageNavigation(host)
+  local function group(key, entries)
+    local navigation = CreateFrame("Frame", nil, window)
+    navigation:SetPoint("TOPLEFT", host, "TOPLEFT", 16, 31)
+    navigation:SetPoint("TOPRIGHT", host, "TOPRIGHT", -16, 31)
+    navigation:SetHeight(24)
+    window[key .. "Navigation"], window[key .. "Buttons"] = navigation, {}
+    local previous
+    for _, entry in ipairs(entries) do
+      local name = entry[1]
+      local control = navigationButton(navigation, entry[2], entry[3], function() showPage(name) end)
+      if previous then control:SetPoint("LEFT", previous, "RIGHT", 12, 0) else control:SetPoint("LEFT", 0, 0) end
+      window[key .. "Buttons"][name] = control
+      previous = control
+    end
+  end
+  group("member", { { "tickets", "Tickets", 84 }, { "raids", "Raid signups", 116 }, { "professions", "Professions", 108 } })
+  group("officer", { { "officer", "Guild ranks", 110 }, { "recruitment", "Recruitment", 116 } })
 end
 
 local function hideCompanion(refreshNativeTabs)
@@ -643,10 +677,11 @@ local function refreshTabVisibility()
   local desktop = not Virtuous.HasDesktopData or Virtuous:HasDesktopData()
   local authorized = desktop and VirtuousAddonDB.officerTools and VirtuousAddonDB.officerTools.authorized == true
   local nextPage = activePage
-  if (not memberActionsAvailable() and activePage == "tickets") or (not desktop and isOfficerPage(activePage)) then nextPage = "raids"
-  elseif not authorized and isOfficerPage(activePage) then nextPage = "tickets" end
+  if not authorized and isOfficerPage(activePage) then nextPage = lastMemberPage end
+  if not memberActionsAvailable() and nextPage == "tickets" then nextPage = "raids" end
   if nextPage ~= activePage then
     activePage = nextPage
+    lastMemberPage = nextPage
     for name, page in pairs(window.pages) do page:SetShown(name == activePage) end
     setTabState()
   end
@@ -660,11 +695,9 @@ end
 local function clearRecruitment()
   local page = window and window.pages and window.pages.recruitment
   if not page or not page.text then return end
-  page.macroText, page.teamId, page.macroIndex, page.actionMessage = "", nil, 1, nil
+  page.macroText, page.teamId, page.macroIndex = "", nil, 1
   page.text:SetText("")
-  page.text:ClearFocus()
-  page.copy:SetEnabled(false)
-  if page.createMacro then page.createMacro:SetEnabled(false) end
+  if page.text.ClearFocus then page.text:ClearFocus() end
   if page.destination then page.destination:SetEnabled(false) end
   if page.teamSelector then page.teamSelector:SetEnabled(false) end
   if page.content then page.content:Hide() end
@@ -681,7 +714,6 @@ local function refreshRecruitment()
   page.content:SetShown(hasTeams)
   page.empty:SetShown(not hasTeams)
   page.preview:SetShown(hasTeams)
-  page.actions:SetShown(hasTeams)
   page.teamSelector:SetEnabled(hasTeams)
   page.destination:SetEnabled(hasTeams)
   if not hasTeams then
@@ -691,11 +723,9 @@ local function refreshRecruitment()
       or (unavailable and "Recruitment could not be loaded" or "No active recruitment"))
     page.emptyMessage:SetText(missing and "The website has not supplied recruitment text yet. Keep the Companion running; reload after it syncs."
       or displayText(unavailable or "No active raid teams are available for recruitment. Changes appear after the Companion syncs."))
-    page.macroText, page.actionMessage = "", nil
+    page.macroText = ""
     page.text:SetText("")
-    page.text:ClearFocus()
-    page.copy:SetEnabled(false)
-    page.createMacro:SetEnabled(false)
+    if page.text.ClearFocus then page.text:ClearFocus() end
     return
   end
   local preferences = Virtuous:RecruitmentPreferences()
@@ -712,22 +742,19 @@ local function refreshRecruitment()
   page.macroIndex = math.max(1, page.macroIndex or 1)
   if team then Virtuous:SelectRecruitment(team.id, page.macroIndex) end
   local text, reason = Virtuous:RecruitmentMacroText(page.teamId, page.macroIndex)
-  if text ~= page.macroText then page.actionMessage = nil end
   page.macroText = text
-  if page.text:GetText() ~= text then page.text:SetText(text); page.text:ClearFocus() end
+  if page.text:GetText() ~= text then page.text:SetText(text) end
   page.count:SetText(string.format("%d / 255 bytes", #text))
   page.macroPager:SetShown(#macros > 1 or (#macros > 0 and page.macroIndex > #macros))
   page.macroCounter:SetText(macros[page.macroIndex] and string.format("Message %d / %d", page.macroIndex, #macros)
     or (#macros > 0 and "Message removed" or "No message available"))
   page.macroPrevious:SetEnabled(page.macroIndex > 1)
   page.macroNext:SetEnabled(page.macroIndex < #macros)
-  page.copy:SetEnabled(text ~= "")
   page.destination.label:SetText(displayText(Virtuous:RecruitmentDestination().label))
-  page.createMacro:SetEnabled(text ~= "" and not (InCombatLockdown and InCombatLockdown()))
-  page.createMacro:SetText(Virtuous:RecruitmentMacroIndex() and "Pick up macro" or "Create macro")
   page.previewPlaceholder:SetShown(text == "")
   page.previewPlaceholder:SetText(displayText(reason or team and team.unavailableReason or "Choose an available recruitment message."))
-  page.message:SetText(displayText(page.actionMessage or "VRecruit uses the latest synced text. Each macro press posts once."))
+  page.message:SetText(displayText(Virtuous.RecruitmentMacroStatus and Virtuous:RecruitmentMacroStatus()
+    or "VRecruit will appear in this character's macro list after the Companion syncs."))
 end
 
 local function chooseRecruitmentTeam(teamId)
@@ -735,7 +762,6 @@ local function chooseRecruitmentTeam(teamId)
   if not Virtuous:SelectRecruitment(teamId, 1) then return end
   local page = window.pages.recruitment
   page.teamId, page.macroIndex = teamId, 1
-  page.actionMessage = nil
   refreshRecruitment()
 end
 
@@ -772,12 +798,12 @@ end
 
 local function createRecruitmentPage(page)
   label(page, "Recruitment", 16, -7, "GameFontNormalLarge")
-  local introduction = label(page, "Post the latest recruitment message with one macro press.", 16, -30, "GameFontHighlightSmall")
+  local introduction = label(page, "Choose the team and chat destination for your recruitment macro.", 16, -30, "GameFontHighlightSmall")
   introduction:SetTextColor(unpack(COLORS.muted))
   page.panel = CreateFrame("Frame", nil, page, "BackdropTemplate")
   page.panel:SetPoint("TOPLEFT", 16, -48)
   page.panel:SetPoint("TOPRIGHT", -16, -48)
-  page.panel:SetHeight(246)
+  page.panel:SetHeight(230)
   applyInset(page.panel)
   page.content = CreateFrame("Frame", nil, page.panel)
   page.content:SetAllPoints()
@@ -819,7 +845,6 @@ local function createRecruitmentPage(page)
           return target.kind == current.kind and target.id == current.id and target.chatType == current.chatType
         end, function()
           Virtuous:SetRecruitmentDestination(target)
-          page.actionMessage = nil
           refreshRecruitment()
         end)
       end
@@ -833,11 +858,11 @@ local function createRecruitmentPage(page)
   page.macroPager:SetPoint("TOPRIGHT", -14, -60)
   page.macroPager:SetSize(174, 22)
   page.macroPrevious = recruitmentTextButton(page.macroPager, "<", 26, function()
-    page.actionMessage = nil; page.macroIndex = math.max(1, (page.macroIndex or 1) - 1); refreshRecruitment()
+    page.macroIndex = math.max(1, (page.macroIndex or 1) - 1); refreshRecruitment()
   end)
   page.macroPrevious:SetPoint("LEFT", 0, 0)
   page.macroNext = recruitmentTextButton(page.macroPager, ">", 26, function()
-    page.actionMessage = nil; page.macroIndex = (page.macroIndex or 1) + 1; refreshRecruitment()
+    page.macroIndex = (page.macroIndex or 1) + 1; refreshRecruitment()
   end)
   page.macroNext:SetPoint("RIGHT", 0, 0)
   page.macroCounter = label(page.macroPager, "", 0, 0, "GameFontHighlightSmall")
@@ -848,16 +873,12 @@ local function createRecruitmentPage(page)
   page.preview:SetPoint("TOPRIGHT", -14, -90)
   page.preview:SetHeight(72)
   applyInset(page.preview, COLORS.background)
-  page.text = CreateFrame("EditBox", nil, page.preview)
-  page.text:SetPoint("TOPLEFT", 10, -10)
+  page.text = label(page.preview, "", 10, -10, "ChatFontNormal")
   page.text:SetPoint("BOTTOMRIGHT", -10, 10)
-  page.text:SetFontObject("ChatFontNormal")
-  page.text:SetMultiLine(true)
-  page.text:SetAutoFocus(false)
-  page.text:SetScript("OnTextChanged", function(self, userInput) if userInput then self:SetText(page.macroText or ""); self:HighlightText() end end)
-  page.text:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
-  page.text:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-  page.text:SetScript("OnHide", function(self) self:ClearFocus() end)
+  page.text:SetJustifyH("LEFT")
+  page.text:SetJustifyV("TOP")
+  page.text:SetWordWrap(true)
+  page.text:SetTextColor(0.9, 0.89, 0.85)
   page.previewPlaceholder = label(page.preview, "", 10, -12, "GameFontHighlightSmall")
   page.previewPlaceholder:SetPoint("TOPRIGHT", -10, -12)
   page.previewPlaceholder:SetJustifyH("LEFT")
@@ -866,28 +887,8 @@ local function createRecruitmentPage(page)
   page.count:ClearAllPoints()
   page.count:SetPoint("TOPRIGHT", -14, -170)
   page.count:SetTextColor(unpack(COLORS.muted))
-  page.actions = CreateFrame("Frame", nil, page.content)
-  page.actions:SetPoint("TOPLEFT", 14, -192)
-  page.actions:SetPoint("TOPRIGHT", -14, -192)
-  page.actions:SetHeight(24)
-  page.createMacro = button(page.actions, "Create macro", 132, function()
-    local index, reason = Virtuous:CreateRecruitmentMacro()
-    if index and PickupMacro then
-      PickupMacro(index)
-      page.actionMessage = "Drag VRecruit to your action bar. It stays current after each Companion sync."
-    else
-      page.actionMessage = reason
-    end
-    refreshRecruitment()
-  end)
-  page.createMacro:SetPoint("TOPLEFT", 0, 0)
-  page.copy = recruitmentTextButton(page.actions, "Select text", 112, function()
-    if not Virtuous:CanViewRecruitment() then clearRecruitment(); return end
-    if page.macroText and page.macroText ~= "" then page.text:SetFocus(); page.text:HighlightText() end
-  end)
-  page.copy:SetPoint("TOPLEFT", 144, 0)
-  page.message = label(page.content, "", 14, -228, "GameFontHighlightSmall")
-  page.message:SetPoint("TOPRIGHT", -14, -228)
+  page.message = label(page.content, "", 14, -192, "GameFontHighlightSmall")
+  page.message:SetPoint("TOPRIGHT", -14, -192)
   page.message:SetJustifyH("LEFT")
   page.message:SetTextColor(unpack(COLORS.muted))
   page.macroIndex = 1
@@ -1364,7 +1365,7 @@ anchorTabs = function(frame)
   -- Custom tabs need a little more breathing room than Blizzard's tightly
   -- packed native strip, especially when the checked border is visible.
   local step = blizzardTabStep(frame)
-  for _, name in ipairs({ "companion", "officer", "recruitment" }) do
+  for _, name in ipairs({ "companion", "officer" }) do
     local tab = window.tabs[name]
     if tab and tab:IsShown() then
       tab:ClearAllPoints()
@@ -1389,7 +1390,7 @@ local function createSideTab(frame, name)
   tab:SetFrameLevel(frame:GetFrameLevel() + 1)
   local icon = tab.Icon or tab.icon or tab.IconTexture
   if icon then icon:SetTexture(data.icon) end
-  tab:SetScript("OnClick", function() showPage(name) end)
+  tab:SetScript("OnClick", function() if name == "officer" then showOfficerPage() else showPage(name) end end)
   tab:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
     GameTooltip:SetText("Virtuous Companion")
@@ -1442,9 +1443,8 @@ function Virtuous:CreateWindow()
   suppressNativeOnShow(CommunitiesFrameGuildDetailsFrame)
   for _, child in ipairs({ companionHost:GetChildren() }) do suppressNativeOnShow(child) end
 
-  window.tabs = { companion = createSideTab(guildFrame, "companion"), officer = createSideTab(guildFrame, "officer"), recruitment = createSideTab(guildFrame, "recruitment") }
+  window.tabs = { companion = createSideTab(guildFrame, "companion"), officer = createSideTab(guildFrame, "officer") }
   window.tabs.officer:Hide()
-  window.tabs.recruitment:Hide()
   for _, detailFrame in ipairs(memberDetailFrames()) do
     if detailFrame.HookScript and not detailFrame.VirtuousTabVisibilityHook then
       detailFrame.VirtuousTabVisibilityHook = true
@@ -1488,20 +1488,8 @@ function Virtuous:CreateWindow()
     hooksecurefunc(guildFrame, "UpdateCommunitiesTabs", refreshCommunitiesTabs)
   end
 
-  window.memberNavigation = CreateFrame("Frame", nil, window)
-  -- Keep inherited Companion visibility, but place the controls in the grey
-  -- guild header above the content host. Child frames are not clipped here.
-  window.memberNavigation:SetPoint("TOPLEFT", companionHost, "TOPLEFT", 16, 31)
-  window.memberNavigation:SetPoint("TOPRIGHT", companionHost, "TOPRIGHT", -16, 31)
-  window.memberNavigation:SetHeight(24)
-  window.memberButtons = {}
-  for index, entry in ipairs({ { "tickets", "Tickets", 84 }, { "raids", "Raid signups", 116 }, { "professions", "Professions", 108 } }) do
-    local name = entry[1]
-    local control = navigationButton(window.memberNavigation, entry[2], entry[3], function() showPage(name) end)
-    if index == 1 then control:SetPoint("LEFT", 0, 0)
-    else control:SetPoint("LEFT", window.memberButtons[index == 2 and "tickets" or "raids"], "RIGHT", 12, 0) end
-    window.memberButtons[name] = control
-  end
+  -- Match the member navigation in the native grey header for both groups.
+  createPageNavigation(companionHost)
   window.status = window:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
   window.status:SetPoint("BOTTOMLEFT", 16, 9)
   window.status:SetTextColor(unpack(COLORS.muted))

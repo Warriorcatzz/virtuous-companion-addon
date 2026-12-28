@@ -107,6 +107,7 @@ function Virtuous:SetRecruitmentDestination(destination)
   for _, target in ipairs(self:RecruitmentDestinations()) do
     if sameDestination(target, destination) then
       preferences.destination = { kind = target.kind, zoneId = target.zoneId, name = target.name, chatType = target.chatType }
+      if self.MaintainRecruitmentMacro then self:MaintainRecruitmentMacro() end
       return true
     end
   end
@@ -120,25 +121,32 @@ function Virtuous:SelectRecruitment(teamId, macroIndex)
   for _, team in ipairs(self:RecruitmentTeams()) do
     if team.id == teamId then
       preferences.teamId, preferences.macroIndex = teamId, math.max(1, math.floor(tonumber(macroIndex) or 1))
+      if self.MaintainRecruitmentMacro then self:MaintainRecruitmentMacro() end
       return true
     end
   end
   return false, "That team is no longer available. Choose a team in Recruitment."
 end
 
-function Virtuous:RecruitmentMacroText(teamId, macroIndex)
+local function selectedRecruitmentMessage(self, teamId, macroIndex)
   local teams, unavailable = self:RecruitmentTeams()
   local preferences = self:RecruitmentPreferences()
   if not preferences then return "", "Wait for your character to finish logging in." end
   -- The initial choice can use the first authoritative team. A removed saved
   -- team must never silently become another team's advertisement.
-  if not preferences.teamId and teams[1] then self:SelectRecruitment(teams[1].id, 1) end
+  if not preferences.teamId and teams[1] then preferences.teamId, preferences.macroIndex = teams[1].id, 1 end
   teamId, macroIndex = teamId or preferences.teamId, macroIndex or preferences.macroIndex or 1
   local team
   for _, row in ipairs(teams) do if row.id == teamId then team = row; break end end
   if not team then return "", unavailable or "Choose an active team in Recruitment." end
   local source = team.macros[macroIndex]
   if not source then return "", team.unavailableReason or "Choose an available recruitment message." end
+  return source
+end
+
+function Virtuous:RecruitmentMacroText(teamId, macroIndex)
+  local source, reason = selectedRecruitmentMessage(self, teamId, macroIndex)
+  if source == "" then return "", reason end
   local target = self:RecruitmentDestination()
   if not target.command and not target.id then return "", "Join the selected chat channel before posting." end
   local message = source:match("^/%d+ (.+)$")
@@ -164,7 +172,7 @@ function Virtuous:PostRecruitment()
   if not send then return false, "Chat is unavailable on this client." end
   local ok = pcall(send, message, target.chatType or "CHANNEL", nil, target.id)
   if not ok then
-    reason = "WoW could not post recruitment. Try again outside the encounter or use the copied text in chat."
+    reason = "WoW could not post recruitment. Try again outside the encounter."
     if self.Notify then self:Notify(reason) end
     return false, reason
   end
@@ -189,8 +197,10 @@ end
 
 function Virtuous:CreateRecruitmentMacro()
   if not self:CanViewRecruitment() then return nil, "Officer access is required." end
-  if InCombatLockdown and InCombatLockdown() then return nil, "Create or pick up the macro after combat." end
-  local text, reason = self:RecruitmentMacroText()
+  if InCombatLockdown and InCombatLockdown() then return nil, "VRecruit will be created automatically after combat." end
+  -- The dispatcher can already exist when its destination is not joined.
+  -- Recheck the live channel and full message limit only when it is pressed.
+  local text, reason = selectedRecruitmentMessage(self)
   if text == "" then return nil, reason end
   local index, conflict = self:RecruitmentMacroIndex()
   if index or conflict then return index, conflict end
@@ -202,4 +212,31 @@ function Virtuous:CreateRecruitmentMacro()
   index = CreateMacro(MACRO_NAME, "Interface\\Icons\\INV_Misc_Note_01", MACRO_BODY, true)
   if not index or index == 0 then return nil, "WoW could not create the recruitment macro." end
   return index
+end
+
+function Virtuous:MaintainRecruitmentMacro()
+  -- CreateMacro can synchronously fire UPDATE_MACROS, which refreshes this
+  -- same lifecycle. Never recurse, duplicate macros or leave the guard set.
+  if self.recruitmentMacroCreating then return nil end
+  self.recruitmentMacroCreating = true
+  local ok, index, reason = pcall(self.CreateRecruitmentMacro, self)
+  self.recruitmentMacroCreating = nil
+  if not ok then index, reason = nil, "WoW could not create VRecruit. It will retry when your macros update." end
+  self.recruitmentMacroFailure = reason
+  return index, reason
+end
+
+function Virtuous:RecruitmentMacroStatus()
+  if not self:CanViewRecruitment() then return "Officer access is required." end
+  local source, reason = selectedRecruitmentMessage(self)
+  if source == "" then return reason end
+  local index, conflict = self:RecruitmentMacroIndex()
+  if index then
+    local text, unavailable = self:RecruitmentMacroText()
+    if text == "" then return unavailable end
+    return "VRecruit is ready in /macro (character-specific). Drag it to your action bar."
+  end
+  if conflict then return conflict end
+  if InCombatLockdown and InCombatLockdown() then return "VRecruit will be created automatically after combat." end
+  return self.recruitmentMacroFailure or "VRecruit will appear automatically in /macro (character-specific)."
 end

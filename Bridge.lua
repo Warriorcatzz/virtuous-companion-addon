@@ -56,6 +56,7 @@ function Virtuous:ConsumeDesktopInbox()
   if self.RecordDesktopGuildData then self:RecordDesktopGuildData() end
   VirtuousAddonDB.notices = type(VirtuousDesktopInbox.notices) == "table" and VirtuousDesktopInbox.notices or {}
   VirtuousDesktopInbox = nil
+  if self.MaintainRecruitmentMacro then self:MaintainRecruitmentMacro() end
   self:Notify(string.format("Sync imported: %d ticket(s), %d raid(s), %d action(s) still pending.", #VirtuousAddonDB.tickets, #VirtuousAddonDB.raids, #VirtuousAddonDB.outbox))
   for index, notice in ipairs(VirtuousAddonDB.notices) do
     if index > 3 then break end

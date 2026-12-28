@@ -8,8 +8,10 @@ VirtuousAddonDB = { officerTools = { authorized = true, recruitment = { teams = 
 } } } }
 local guild, desktop = true, true
 local Virtuous = { IsGuildMember = function() return guild end, HasDesktopData = function() return desktop end }
+local macroStatus = "VRecruit is ready in /macro > Character Specific. Drag it to your action bar."
 assert(loadfile("Recruitment.lua"))("VirtuousCompanion", Virtuous)
 assert(loadfile("UI.lua"))("VirtuousCompanion", Virtuous)
+function Virtuous:RecruitmentMacroStatus() return macroStatus end
 local function upvalue(fn, wanted, replacement)
   for index = 1, 100 do
     local name, value = debug.getupvalue(fn, index)
@@ -50,14 +52,21 @@ local function region(kind, parent, template)
   function frame:SetBackdrop(value) self.backdrop = value end
   function frame:SetBackdropColor(...) self.background = { ... } end
   function frame:SetBackdropBorderColor(...) self.border = { ... } end
+  function frame:SetColorTexture(...) self.background = { ... } end
+  function frame:SetFrameStrata(value) self.strata = value end
+  function frame:GetFrameStrata() return self.strata or "MEDIUM" end
+  function frame:SetFrameLevel(value) self.level = value end
+  function frame:GetFrameLevel() return self.level or 1 end
   function frame:SetHighlightTexture() end
   function frame:SetJustifyH(value) self.justifyH = value end
+  function frame:SetJustifyV(value) self.justifyV = value end
   function frame:SetWordWrap(value) self.wordWrap = value end
   function frame:SetFontObject(value) self.font = value end
   function frame:SetTextColor(...) self.color = { ... } end
   function frame:SetMultiLine(value) self.multiline = value end
   function frame:SetAutoFocus() end
   function frame:CreateFontString(_, _, font) return region("FontString", self, font) end
+  function frame:CreateTexture() return region("Texture", self) end
   function frame:Click() assert(self.enabled); self.scripts.OnClick(self) end
   return frame
 end
@@ -74,9 +83,12 @@ end }
 local page = region()
 page:SetSize(600, 304)
 local window = region()
+window:SetSize(600, 336)
+page.parent = window
+window.children[#window.children + 1] = page
+page:SetPoint("TOPLEFT", 0, -32)
 window.pages = { tickets = region(), raids = region(), professions = region(), officer = region(), recruitment = page }
-window.tabs = { companion = region(), officer = region(), recruitment = region() }
-window.memberNavigation, window.memberButtons = region(), {}
+window.tabs = { companion = region(), officer = region() }
 local refresh = upvalue(Virtuous.Refresh, "refreshRecruitment")
 local refreshVisibility = upvalue(Virtuous.Refresh, "refreshTabVisibility")
 local sideVisibility = upvalue(refreshVisibility, "refreshSideTabVisibility")
@@ -88,24 +100,54 @@ upvalue(showPage, "hideNativeGuildContent", function() end)
 upvalue(showPage, "showTicketView", function() end)
 local buildPage = upvalue(Virtuous.CreateWindow, "createRecruitmentPage")
 buildPage(page)
+upvalue(Virtuous.CreateWindow, "createPageNavigation")(page)
 function Virtuous:Refresh() refreshVisibility(); refresh() end
 
 showPage("recruitment")
-assert(window.tabs.recruitment.checked and not window.tabs.companion.checked and not window.tabs.officer.checked)
-assert(not window.memberNavigation:IsShown())
+assert(window.tabs.officer.checked and not window.tabs.companion.checked and window.tabs.recruitment == nil)
+assert(not window.memberNavigation:IsShown() and window.officerNavigation:IsShown())
+assert(not window.officerButtons.recruitment.enabled and window.officerButtons.officer.enabled)
 assert(page.teamId == "blue" and page.text:GetText() == "/1 Blue needs Healers. Tue/Thu 20:00-23:00 ST.")
 assert(page.count:GetText() == #page.text:GetText() .. " / 255 bytes")
-assert(page.destination.label:GetText():find("General", 1, true) and page.createMacro.enabled)
-assert(page.content:IsShown() and page.preview:IsShown() and page.actions:IsShown() and not page.empty:IsShown())
+assert(page.destination.label:GetText():find("General", 1, true))
+assert(page.content:IsShown() and page.preview:IsShown() and not page.empty:IsShown())
 assert(page.teamSelector.template == "BackdropTemplate" and page.destination.template == "BackdropTemplate")
 assert(page.teamSelector.parent == page.destination.parent and page.teamSelector.height == page.destination.height)
 assert(page.teamSelector.anchors[1][3] == -18 and page.destination.anchors[1][5] == -18, "Selectors must share one row")
-assert(page.preview.height == 72 and page.text.multiline, "The preview provides room for four readable lines")
-assert(page.createMacro.parent == page.copy.parent and page.createMacro.anchors[1][3] == page.copy.anchors[1][3])
-assert(page.copy.template == "BackdropTemplate", "Only the primary action uses the red action-button style")
+assert(page.preview.height == 72 and page.text.kind == "FontString" and page.text.wordWrap and page.text.justifyV == "TOP")
+assert(page.createMacro == nil and page.copy == nil and page.actions == nil, "Recruitment has no manual create or copy actions")
+assert(page.message:GetText() == macroStatus)
+macroStatus = "VRecruit is waiting for a free character macro slot."
+refresh()
+assert(page.message:GetText() == macroStatus, "The status is refreshed from the automatic macro lifecycle")
+macroStatus = "VRecruit is ready in /macro > Character Specific. Drag it to your action bar."
+refresh()
 assert(page.panel.height + 48 <= 294, "The grouped panel must fit above the guild footer at the native page height")
 assert(page.teamPrevious == nil and page.teamNext == nil and page.teamCounter == nil)
 assert(page.macroPager:IsShown() and page.macroCounter:GetText() == "Message 1 / 2")
+assert(window.officerNavigation.height == window.memberNavigation.height)
+assert(window.officerNavigation.anchors[1][1] == window.memberNavigation.anchors[1][1]
+  and window.officerNavigation.anchors[1][5] == window.memberNavigation.anchors[1][5], "Both navigation groups share the native header placement")
+local officerSide = upvalue(Virtuous.CreateWindow, "createSideTab")(window, "officer")
+assert(upvalue(upvalue(Virtuous.CreateWindow, "createSideTab"), "TAB_DATA").recruitment == nil)
+window.officerButtons.officer:Click()
+assert(window.pages.officer:IsShown() and not page:IsShown() and window.tabs.officer.checked)
+assert(not window.officerButtons.officer.enabled and window.officerButtons.recruitment.enabled)
+window.officerButtons.recruitment:Click()
+showPage("companion")
+window.memberButtons.professions:Click()
+assert(window.pages.professions:IsShown() and window.memberNavigation:IsShown() and not window.officerNavigation:IsShown())
+officerSide:Click()
+assert(page:IsShown() and window.tabs.officer.checked and not window.tabs.companion.checked, "Officer restores its last internal page")
+local hideCompanion = upvalue(Virtuous.CreateWindow, "hideCompanion")
+hideCompanion(false)
+assert(not window.memberNavigation:IsShown() and not window.officerNavigation:IsShown())
+assert(not window.tabs.companion.checked and not window.tabs.officer.checked)
+officerSide:Click()
+assert(page:IsShown() and not window.officerButtons.recruitment.enabled, "Returning from Blizzard's native page restores Recruitment")
+showPage("companion")
+assert(window.pages.professions:IsShown(), "Companion keeps its own internal page independently")
+officerSide:Click()
 page.teamSelector:Click()
 assert(#menuOptions == 2 and menuOptions[1].selected() and not menuOptions[2].selected())
 menuOptions[2].choose()
@@ -117,8 +159,7 @@ assert(page.teamId == "blue" and page.macroIndex == 1)
 page.macroNext:Click()
 assert(page.text:GetText():find("needs DPS", 1, true) and page.macroPrevious.enabled and not page.macroNext.enabled)
 assert(Virtuous:RecruitmentPreferences().macroIndex == 2)
-page.copy:Click()
-assert(page.text.focused and page.text.highlighted)
+assert(not page.text.focused and not page.text.highlighted and next(page.text.scripts) == nil, "The preview never captures focus or selects text")
 
 -- A fresh page restores character preferences, even when the synced team
 -- order changes, and destination selection updates the copyable preview.
@@ -134,19 +175,6 @@ for _, option in ipairs(menuOptions) do if option.caption == "Guild" then option
 assert(page.text:GetText() == "/g Blue needs DPS. Tue/Thu 20:00-23:00 ST.")
 Virtuous:SetRecruitmentDestination({ kind = "general" })
 syncedTeams[1], syncedTeams[2] = syncedTeams[2], syncedTeams[1]
-refresh()
-
--- Exercise the primary action's actual callback without touching game macros.
-local createMacro, macroIndex = Virtuous.CreateRecruitmentMacro, Virtuous.RecruitmentMacroIndex
-local pickedUp
-function Virtuous:CreateRecruitmentMacro() return 127 end
-function Virtuous:RecruitmentMacroIndex() return 127 end
-function PickupMacro(index) pickedUp = index end
-page.createMacro:Click()
-assert(pickedUp == 127 and page.createMacro:GetText() == "Pick up macro")
-assert(page.message:GetText():find("Drag VRecruit", 1, true))
-Virtuous.CreateRecruitmentMacro, Virtuous.RecruitmentMacroIndex = createMacro, macroIndex
-page.actionMessage = nil
 refresh()
 
 local function captureLayout()
@@ -172,7 +200,7 @@ local originalMessages = blue.macros
 blue.macros = { "/2 <Virtuous> Team Blue recruiting: Restoration Druid, Holy Paladin and Melee/Ranged DPS. Raids Tue/Thu 20:00-23:00 ST. Whisper for info." }
 page.macroIndex = 1
 refresh()
-assert(not page.macroPager:IsShown() and page.createMacro.enabled and page.copy.enabled)
+assert(not page.macroPager:IsShown() and page.text:GetText() ~= "")
 local validLayout = captureLayout()
 blue.macros = originalMessages
 page.macroIndex = 2
@@ -183,10 +211,10 @@ refresh()
 local snapshot = VirtuousAddonDB.officerTools.recruitment
 VirtuousAddonDB.officerTools.recruitment = nil
 refresh()
-assert(page.empty:IsShown() and not page.content:IsShown() and not page.preview:IsShown() and not page.actions:IsShown())
+assert(page.empty:IsShown() and not page.content:IsShown() and not page.preview:IsShown())
 assert(page.emptyHeading:GetText() == "Recruitment is waiting for sync")
 assert(page.emptyMessage:GetText() == "The website has not supplied recruitment text yet. Keep the Companion running; reload after it syncs.")
-assert(page.text:GetText() == "" and not page.text.focused and not page.createMacro.enabled and not page.copy.enabled)
+assert(page.text:GetText() == "" and not page.text.focused)
 local waitingLayout = captureLayout()
 VirtuousAddonDB.officerTools.recruitment = snapshot
 refresh()
@@ -207,12 +235,10 @@ page.macroIndex = 2
 refresh()
 
 -- Removing a team stops its macro; it never silently selects another team.
-page.text.focused = true
 table.remove(VirtuousAddonDB.officerTools.recruitment.teams, 1)
 refresh()
 assert(page.teamId == "blue" and page.text:GetText() == "")
-assert(not page.text.focused and not page.copy.enabled)
-assert(not page.createMacro.enabled)
+assert(not page.text.focused)
 assert(page.teamSelector.label:GetText() == "Choose a team")
 page.teamSelector:Click()
 assert(#menuOptions == 1)
@@ -222,12 +248,11 @@ assert(page.previewPlaceholder:GetText() == "Recruitment is closed for this team
 
 -- Revocation while open hides the tab, selects a member page and releases focus.
 page.text:SetText("OLD PRIVATE TEXT")
-page.text.focused = true
 VirtuousAddonDB.officerTools = { authorized = false, entries = {} }
 Virtuous:Refresh()
-assert(not window.tabs.recruitment:IsShown() and window.pages.tickets:IsShown())
+assert(not window.tabs.officer:IsShown() and window.pages.professions:IsShown())
 assert(page.text:GetText() == "" and not page.text.focused)
-assert(not page.destination.enabled and not page.teamSelector.enabled and not page.createMacro.enabled)
+assert(not page.destination.enabled and not page.teamSelector.enabled and not window.officerNavigation:IsShown())
 assert(not page.content:IsShown() and not page.empty:IsShown())
 showPage("recruitment")
 assert(not page:IsShown(), "Ordinary members cannot select recruitment")
@@ -261,5 +286,5 @@ VirtuousAddonDB.officerTools.recruitment = nil
 local empty, reason = Virtuous:RecruitmentTeams()
 assert(#empty == 0 and reason:find("sync", 1, true))
 -- Optional standalone verification uses these snapshots of the real component.
-RecruitmentLayoutFixture = { pageId = page.id, valid = validLayout, waiting = waitingLayout }
+RecruitmentLayoutFixture = { pageId = window.id, width = 600, height = 336, valid = validLayout, waiting = waitingLayout }
 print("Recruitment: actual compact controls, team/destination callbacks, saved selection, sync waiting states, access revocation and UTF-8 limits passed")

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.14 - 2026-12-28
+
+- Combine Guild Ranks and Recruitment under one Officer side tab with internal navigation matching the Companion pages.
+- Automatically create the character-specific VRecruit macro on login or sync, without opening the panel. Find it in /macro and drag it to an action bar.
+- Remove Create macro and Select text buttons; show automatic macro readiness or a useful blocked status below the recruitment preview.
+- Retry creation after combat or macro-slot changes without overwriting user macros or posting any chat in the background.
+
 ## 0.13.13 - 2026-12-28
 
 - Rebuild Recruitment as a compact panel with matching team and destination selectors, a readable preview and grouped macro/copy actions.

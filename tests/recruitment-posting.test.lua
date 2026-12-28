@@ -2,6 +2,7 @@
 -- posting without constructing or opening the recruitment UI.
 local guid, guild, desktop, combat, lockdown = "Player-1-Officer", true, true, false, false
 local channels, sent, macros, created = {}, {}, {}, {}
+local onMacroCreated
 local accountMacros, characterMacros = 0, 0
 local dispatcher = "/run if Virtuous then Virtuous:PostRecruitment() end"
 
@@ -28,6 +29,7 @@ function CreateMacro(name, icon, body, perCharacter)
   local index = Constants.MacroConsts.MAX_ACCOUNT_MACROS + characterMacros
   macros[index] = { name = name, icon = icon, body = body }
   created[#created + 1] = { name = name, body = body, perCharacter = perCharacter, index = index }
+  if onMacroCreated then onMacroCreated() end
   return index
 end
 function EditMacro() error("A stable recruitment dispatcher must not overwrite existing macros") end
@@ -94,6 +96,7 @@ local function reset()
     { id = 9, name = "GuildRecruit" },
   }
   sent, macros, created = {}, {}, {}
+  onMacroCreated = nil
   accountMacros, characterMacros = 0, 0
   VirtuousAddonDB.recruitmentPreferences = nil
   snapshot()
@@ -260,4 +263,119 @@ assert(#created == 0)
 combat = false
 assert(Virtuous:CreateRecruitmentMacro(), "Creating after combat must recover normally")
 
-print("Recruitment posting: dynamic General, stable destinations, current authorization and sync, GUID preferences, UTF-8 bounds and safe character macro ownership passed")
+-- The managed macro exists without opening a window or clicking a create
+-- button. A default team is selected from the authoritative synced snapshot.
+reset()
+local pendingStatus = Virtuous:RecruitmentMacroStatus()
+assert(type(pendingStatus) == "string" and #pendingStatus > 0)
+assert(#created == 0 and #sent == 0, "Status reads must not create the initial macro")
+local autoIndex, autoReason = Virtuous:MaintainRecruitmentMacro()
+assert(autoIndex and macros[autoIndex].name == "VRecruit", tostring(autoReason))
+assert(Virtuous:RecruitmentPreferences().teamId == "blue")
+assert(macros[autoIndex].body == dispatcher and #created == 1 and #sent == 0)
+for _ = 1, 3 do assert(Virtuous:MaintainRecruitmentMacro() == autoIndex) end
+assert(#created == 1, "Repeated background refreshes must reuse the character macro")
+local readyStatus = Virtuous:RecruitmentMacroStatus()
+assert(type(readyStatus) == "string" and readyStatus:find("VRecruit", 1, true))
+assert(#created == 1 and #sent == 0, "Reading macro status must have no macro or chat side effects")
+
+-- Selecting a team or destination also maintains the macro automatically.
+reset()
+assert(Virtuous:SelectRecruitment("red", 1))
+assert(#created == 1 and created[1].body == dispatcher)
+assert(Virtuous:SetRecruitmentDestination({ kind = "chat", chatType = "GUILD" }))
+assert(#created == 1 and #sent == 0)
+assert(Virtuous:SelectRecruitment("blue", 2))
+snapshot(nil, "/2 The latest synced recruitment text")
+assert(Virtuous:MaintainRecruitmentMacro() == created[1].index)
+assert(#created == 1 and macros[created[1].index].body == dispatcher)
+posted("The latest synced recruitment text", "GUILD", nil)
+reset()
+assert(Virtuous:SetRecruitmentDestination({ kind = "chat", chatType = "SAY" }))
+assert(#created == 1, "Choosing a destination must maintain the macro before any UI opens")
+
+-- CreateMacro may synchronously trigger UPDATE_MACROS before returning. The
+-- background maintenance path must not recurse into a second creation.
+reset()
+local reentries = 0
+onMacroCreated = function()
+  reentries = reentries + 1
+  assert(reentries == 1, "Macro maintenance must guard synchronous update reentry")
+  Virtuous:MaintainRecruitmentMacro()
+end
+assert(Virtuous:MaintainRecruitmentMacro())
+assert(reentries == 1 and #created == 1 and #sent == 0)
+onMacroCreated = nil
+macros[created[1].index], characterMacros = nil, 0
+assert(Virtuous:MaintainRecruitmentMacro())
+assert(#created == 2, "Deleting the managed macro must allow automatic recreation")
+assert(macros[created[2].index].body == dispatcher)
+reset()
+local realCreateMacro = CreateMacro
+CreateMacro = function() error("fixture macro API failure") end
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+assert(not Virtuous:RecruitmentMacroStatus():find("fixture macro API failure", 1, true))
+CreateMacro = realCreateMacro
+assert(Virtuous:MaintainRecruitmentMacro() and #created == 1,
+  "A macro API failure must release the reentry guard so a later event can recover")
+
+-- The dispatcher can wait for General to be joined; creation must not depend
+-- on a currently resolved channel number or advertise to another channel.
+reset()
+channels = { { id = 1, name = "Trade", zoneId = 2 } }
+assert(Virtuous:MaintainRecruitmentMacro())
+assert(#created == 1 and #sent == 0)
+unavailable(function() return Virtuous:PostRecruitment() end)
+channels[#channels + 1] = { id = 7, name = "General", zoneId = 1 }
+assert(Virtuous:MaintainRecruitmentMacro() == created[1].index and #created == 1)
+posted("Blue needs Healers. Tue/Thu 20:00-23:00 ST.", "CHANNEL", 7)
+
+-- Combat postpones creation until the regen event retries it. Capacity and
+-- user-name collisions report a reason while preserving all existing macros.
+reset()
+combat = true
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+local combatStatus = Virtuous:RecruitmentMacroStatus()
+assert(type(combatStatus) == "string" and combatStatus:lower():find("combat", 1, true))
+assert(#created == 0)
+combat = false
+assert(Virtuous:MaintainRecruitmentMacro() and #created == 1)
+reset()
+characterMacros = Constants.MacroConsts.MAX_CHARACTER_MACROS
+for index = 1, characterMacros do macros[120 + index] = { name = "User" .. index, body = "/say user", icon = 1 } end
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+local fullStatus = Virtuous:RecruitmentMacroStatus()
+assert(type(fullStatus) == "string" and fullStatus:lower():find("full", 1, true))
+assert(#created == 0 and macros[121].body == "/say user")
+macros[150], characterMacros = nil, characterMacros - 1
+assert(Virtuous:MaintainRecruitmentMacro() and #created == 1)
+reset()
+characterMacros = 1
+macros[121] = { name = "VRecruit", body = "/say My own macro", icon = 1 }
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+local conflictStatus = Virtuous:RecruitmentMacroStatus()
+assert(type(conflictStatus) == "string" and #conflictStatus > 0)
+assert(#created == 0 and macros[121].body == "/say My own macro")
+
+-- Invalid snapshots and missing current authorization never create macros.
+-- Losing access also makes a previously created dispatcher stop posting.
+for _, deny in ipairs({
+  function() snapshot("/run bad()") end,
+  function() VirtuousAddonDB.officerTools.authorized = false end,
+  function() desktop = false end,
+  function() guild = false end,
+  function() VirtuousAddonDB.officerTools.recruitment = nil end,
+}) do
+  reset()
+  deny()
+  unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+  assert(#created == 0, "Unavailable recruitment must not create an automatic macro")
+end
+reset()
+assert(Virtuous:MaintainRecruitmentMacro())
+VirtuousAddonDB.officerTools.authorized = false
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+unavailable(function() return Virtuous:PostRecruitment() end)
+assert(#created == 1 and macros[created[1].index].body == dispatcher)
+
+print("Recruitment posting: dynamic General, authorization, UTF-8 bounds, automatic character macro lifecycle and safe ownership passed")
