@@ -315,6 +315,8 @@ events:RegisterEvent("PLAYER_LOGIN")
 events:RegisterEvent("PLAYER_ENTERING_WORLD")
 events:RegisterEvent("GUILD_ROSTER_UPDATE")
 events:RegisterEvent("PLAYER_GUILD_UPDATE")
+events:RegisterEvent("CHANNEL_UI_UPDATE")
+events:RegisterEvent("PLAYER_REGEN_ENABLED")
 events:SetScript("OnEvent", function(_, event, arg)
   if event == "ADDON_LOADED" and arg == addonName then
     Virtuous:InitializeDatabase()
@@ -323,5 +325,7 @@ events:SetScript("OnEvent", function(_, event, arg)
     Virtuous:UpdateGuildAccess()
   elseif event == "PLAYER_ENTERING_WORLD" or event == "GUILD_ROSTER_UPDATE" or event == "PLAYER_GUILD_UPDATE" then
     Virtuous:UpdateGuildAccess(event == "GUILD_ROSTER_UPDATE")
+  elseif (event == "CHANNEL_UI_UPDATE" or event == "PLAYER_REGEN_ENABLED") and VirtuousAddonDB and Virtuous.Refresh then
+    Virtuous:Refresh()
   end
 end)

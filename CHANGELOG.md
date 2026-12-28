@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.12 - 2026-12-28
+
+- Default recruitment to General using its live channel identity, regardless of channel ordering or client language.
+- Choose another joined channel, Guild, Officer or Say; remember the destination and selected team/message per character.
+- Create the character macro VRecruit and pick it up for your action bar. Each press uses the current imported website text and resolves the chosen channel again.
+- Recheck officer access, active team, chat availability and the full 255-byte limit before each post. Missing channels or removed teams stop posting.
+
 ## 0.13.11 - 2026-12-28
 
 - Add an officer-only Recruitment tab beside Guild Ranks.
