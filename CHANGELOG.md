@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.11 - 2026-12-28
+
+- Add an officer-only Recruitment tab beside Guild Ranks.
+- Sync the website's current database-backed team recruitment macros through the existing desktop inbox.
+- Browse teams and separate macros, see the 255-byte limit, and select text for copying without sending chat automatically.
+
 ## 0.13.10 - 2026-12-14
 
 - Sync native profession skill levels independently of recipe catalogue scans.

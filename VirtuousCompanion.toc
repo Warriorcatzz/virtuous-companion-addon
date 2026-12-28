@@ -3,7 +3,7 @@
 ## Title: Virtuous Companion
 ## Notes: In-game tickets and guild synchronisation for Virtuous
 ## Author: Virtuous Guild
-## Version: 0.13.10
+## Version: 0.13.11
 ## X-Curse-Project-ID: 1831149
 ## OptionalDeps: VirtuousCompanion_Data
 ## SavedVariables: VirtuousAddonDB
@@ -17,5 +17,6 @@ ProfessionSharingData.lua
 ProfessionSharing.lua
 DiscordRoster.lua
 GuildRanks.lua
+Recruitment.lua
 Professions.lua
 UI.lua

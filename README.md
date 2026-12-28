@@ -1,6 +1,6 @@
 # Virtuous Companion WoW addon
 
-The in-game Virtuous guild client. One Companion tab in Blizzard's Guild & Communities window contains Tickets, Raid Signups and Professions, with navigation in the grey header. Officers also receive a separate server-authorised Guild Ranks tab. Material and absence forms live together under Tickets. Use `/virtuous` or `/vt` to open Companion.
+The in-game Virtuous guild client. One Companion tab in Blizzard's Guild & Communities window contains Tickets, Raid Signups and Professions, with navigation in the grey header. Officers also receive separate server-authorised Guild Ranks and Recruitment tabs. Material and absence forms live together under Tickets. Use `/virtuous` or `/vt` to open Companion.
 
 ## Install
 
@@ -64,6 +64,10 @@ Only the main addon is distributed. The desktop-generated `VirtuousCompanion_Dat
 - Keep the protocol ready for future versioned loot/mail events.
 
 ## Important sync behaviour
+
+### Officer recruitment
+
+Recruitment uses the same server-verified officer access as Guild Ranks. It displays the current website macros from database recruitment needs and general raid schedules, delivered privately through the existing Companion inbox. Choose a team and macro, then select the text and press Ctrl+C. Each macro includes its command and stays within 255 UTF-8 bytes. The addon neither stores an independent recruitment configuration nor broadcasts officer snapshots to other players. Let the Companion sync and use `/reload` to import changes. Loss of officer access hides the tab and clears its displayed text.
 
 ### Sharing between guild members
 

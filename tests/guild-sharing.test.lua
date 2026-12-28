@@ -86,7 +86,7 @@ local function inbox(offset, team, title, directory)
     acknowledgedEventIds = { "PRIVATE_EVENT" },
     tickets = { { id = "PRIVATE_TICKET", messages = { { content = "PRIVATE_REPLY" } } } },
     characters = { { id = "PRIVATE_CHARACTER", wowName = "Publisher" } },
-    officerTools = { authorized = true, entries = { { name = "PRIVATE_OFFICER" } } },
+    officerTools = { authorized = true, entries = { { name = "PRIVATE_OFFICER" } }, recruitment = { teams = { { id = "blue", macros = { "PRIVATE_RECRUITMENT" } } } } },
     notices = { "PRIVATE_NOTICE" },
     discordRoster = directory,
     raidAccess = { revision = stamp(offset), rows = {
