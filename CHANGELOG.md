@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.13.15 - 2026-12-28
+
+- Create VRecruit in General Macros with the red question-mark icon, shared across the account.
+- Safely replace addon-created character copies after verifying the shared macro; clean up an alt's old copy when that character next has authorized recruitment data.
+- Preserve user-edited macros and retry blocked migration after combat or when a General macro slot becomes available.
+- Keep the active character's selected team, message and destination when using the shared macro. Drag the General copy onto an action bar once after migration.
+
 ## 0.13.14 - 2026-12-28
 
 - Combine Guild Ranks and Recruitment under one Officer side tab with internal navigation matching the Companion pages.

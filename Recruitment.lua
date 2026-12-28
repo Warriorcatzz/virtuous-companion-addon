@@ -37,6 +37,7 @@ end
 
 local MACRO_NAME = "VRecruit"
 local MACRO_BODY = "/run if Virtuous then Virtuous:PostRecruitment() end"
+local MACRO_ICON = 134400 -- INV_Misc_QuestionMark
 local CHAT_TARGETS = {
   { kind = "chat", chatType = "GUILD", command = "/g", label = "Guild" },
   { kind = "chat", chatType = "OFFICER", command = "/o", label = "Officer" },
@@ -179,39 +180,93 @@ function Virtuous:PostRecruitment()
   return true
 end
 
-function Virtuous:RecruitmentMacroIndex()
+local function ownedMacro(name, body)
+  return name == MACRO_NAME and type(body) == "string" and body:gsub("[\r\n]+$", "") == MACRO_BODY
+end
+
+local function questionMark(icon)
+  return icon == MACRO_ICON or type(icon) == "string" and icon:lower():gsub("\\", "/") == "interface/icons/inv_misc_questionmark"
+end
+
+local function recruitmentMacros()
   if not GetNumMacros or not GetMacroInfo then return nil, "WoW macros are unavailable." end
   local account, character = GetNumMacros()
   local constants = Constants and Constants.MacroConsts or {}
   local accountLimit = constants.MAX_ACCOUNT_MACROS or MAX_ACCOUNT_MACROS or 120
+  local found = { account = {}, character = {}, accountCount = account, accountLimit = accountLimit }
   for index = 1, accountLimit + character do
     if index <= account or index > accountLimit then
       local name, _, body = GetMacroInfo(index)
       if name == MACRO_NAME then
-        if index > accountLimit and type(body) == "string" and body:gsub("[\r\n]+$", "") == MACRO_BODY then return index end
-        return nil, "A different macro is already named VRecruit. Rename it before creating this macro."
+        if not ownedMacro(name, body) then
+          found.conflict = "A different macro is already named VRecruit. Rename it before creating this macro."
+        else
+          local scope = index <= accountLimit and found.account or found.character
+          scope[#scope + 1] = index
+        end
       end
     end
   end
+  return found
+end
+
+function Virtuous:RecruitmentMacroIndex()
+  local found, reason = recruitmentMacros()
+  if not found then return nil, reason end
+  if found.conflict then return nil, found.conflict end
+  return found.account[1]
 end
 
 function Virtuous:CreateRecruitmentMacro()
   if not self:CanViewRecruitment() then return nil, "Officer access is required." end
-  if InCombatLockdown and InCombatLockdown() then return nil, "VRecruit will be created automatically after combat." end
   -- The dispatcher can already exist when its destination is not joined.
   -- Recheck the live channel and full message limit only when it is pressed.
   local text, reason = selectedRecruitmentMessage(self)
   if text == "" then return nil, reason end
-  local index, conflict = self:RecruitmentMacroIndex()
-  if index or conflict then return index, conflict end
-  if not CreateMacro or not GetNumMacros then return nil, "WoW macros are unavailable." end
-  local _, character = GetNumMacros()
-  local constants = Constants and Constants.MacroConsts or {}
-  local limit = constants.MAX_CHARACTER_MACROS or MAX_CHARACTER_MACROS or 30
-  if character >= limit then return nil, "Your character macro slots are full. Free a slot in /macro first." end
-  index = CreateMacro(MACRO_NAME, "Interface\\Icons\\INV_Misc_Note_01", MACRO_BODY, true)
-  if not index or index == 0 then return nil, "WoW could not create the recruitment macro." end
-  return index
+  local found, unavailable = recruitmentMacros()
+  if not found then return nil, unavailable end
+  if found.conflict then return nil, found.conflict end
+  local index = found.account[1]
+  local icon = index and select(2, GetMacroInfo(index))
+  if index and #found.account == 1 and #found.character == 0 and questionMark(icon) then return index end
+  if InCombatLockdown and InCombatLockdown() then return nil, "VRecruit will be updated automatically after combat." end
+  if not index then
+    if found.accountCount >= found.accountLimit then return nil, "Your General macro slots are full. Free a slot in /macro first." end
+    if not CreateMacro then return nil, "WoW macros are unavailable." end
+    CreateMacro(MACRO_NAME, MACRO_ICON, MACRO_BODY, false)
+    found, unavailable = recruitmentMacros()
+    if not found or found.conflict then return nil, unavailable or found and found.conflict end
+    index = found.account[1]
+    if not index then return nil, "WoW could not create VRecruit in General Macros. Your existing macro was kept." end
+  end
+  icon = select(2, GetMacroInfo(index))
+  if not questionMark(icon) then
+    if not EditMacro then return nil, "WoW could not update VRecruit's question-mark icon." end
+    EditMacro(index, MACRO_NAME, MACRO_ICON)
+  end
+  -- General and current-character indices can shift on each mutation. Scan
+  -- again before every deletion; only exact copies of our dispatcher qualify.
+  -- Offline characters' old copies are cleaned up when they next have
+  -- authorized recruitment data.
+  local bound = #found.account + #found.character
+  for _ = 1, bound do
+    found, unavailable = recruitmentMacros()
+    if not found or found.conflict then return nil, unavailable or found and found.conflict end
+    index = found.account[1]
+    if not index or not questionMark(select(2, GetMacroInfo(index))) then
+      return nil, "VRecruit could not be verified in General Macros. Your existing macro was kept."
+    end
+    local duplicate = found.character[#found.character] or (#found.account > 1 and found.account[#found.account])
+    if not duplicate then return index end
+    if not DeleteMacro then return nil, "VRecruit is in General Macros, but an older duplicate could not be removed." end
+    local count = #found.account + #found.character
+    DeleteMacro(duplicate)
+    local after = recruitmentMacros()
+    if not after or #after.account + #after.character >= count then
+      return nil, "VRecruit is in General Macros, but an older duplicate could not be removed."
+    end
+  end
+  return self:RecruitmentMacroIndex()
 end
 
 function Virtuous:MaintainRecruitmentMacro()
@@ -221,7 +276,7 @@ function Virtuous:MaintainRecruitmentMacro()
   self.recruitmentMacroCreating = true
   local ok, index, reason = pcall(self.CreateRecruitmentMacro, self)
   self.recruitmentMacroCreating = nil
-  if not ok then index, reason = nil, "WoW could not create VRecruit. It will retry when your macros update." end
+  if not ok then index, reason = nil, "WoW could not update VRecruit. It will retry when your macros update." end
   self.recruitmentMacroFailure = reason
   return index, reason
 end
@@ -232,11 +287,12 @@ function Virtuous:RecruitmentMacroStatus()
   if source == "" then return reason end
   local index, conflict = self:RecruitmentMacroIndex()
   if index then
+    if self.recruitmentMacroFailure then return self.recruitmentMacroFailure end
     local text, unavailable = self:RecruitmentMacroText()
     if text == "" then return unavailable end
-    return "VRecruit is ready in /macro (character-specific). Drag it to your action bar."
+    return "VRecruit is ready in /macro (General Macros). Drag it to your action bar."
   end
   if conflict then return conflict end
-  if InCombatLockdown and InCombatLockdown() then return "VRecruit will be created automatically after combat." end
-  return self.recruitmentMacroFailure or "VRecruit will appear automatically in /macro (character-specific)."
+  if InCombatLockdown and InCombatLockdown() then return "VRecruit will be updated automatically after combat." end
+  return self.recruitmentMacroFailure or "VRecruit will appear automatically in /macro (General Macros)."
 end

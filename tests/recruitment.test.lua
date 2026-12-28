@@ -8,7 +8,7 @@ VirtuousAddonDB = { officerTools = { authorized = true, recruitment = { teams = 
 } } } }
 local guild, desktop = true, true
 local Virtuous = { IsGuildMember = function() return guild end, HasDesktopData = function() return desktop end }
-local macroStatus = "VRecruit is ready in /macro > Character Specific. Drag it to your action bar."
+local macroStatus = "VRecruit is ready in /macro (General Macros). Drag it to your action bar."
 assert(loadfile("Recruitment.lua"))("VirtuousCompanion", Virtuous)
 assert(loadfile("UI.lua"))("VirtuousCompanion", Virtuous)
 function Virtuous:RecruitmentMacroStatus() return macroStatus end
@@ -117,10 +117,10 @@ assert(page.teamSelector.anchors[1][3] == -18 and page.destination.anchors[1][5]
 assert(page.preview.height == 72 and page.text.kind == "FontString" and page.text.wordWrap and page.text.justifyV == "TOP")
 assert(page.createMacro == nil and page.copy == nil and page.actions == nil, "Recruitment has no manual create or copy actions")
 assert(page.message:GetText() == macroStatus)
-macroStatus = "VRecruit is waiting for a free character macro slot."
+macroStatus = "VRecruit is waiting for a free slot in /macro (General Macros)."
 refresh()
 assert(page.message:GetText() == macroStatus, "The status is refreshed from the automatic macro lifecycle")
-macroStatus = "VRecruit is ready in /macro > Character Specific. Drag it to your action bar."
+macroStatus = "VRecruit is ready in /macro (General Macros). Drag it to your action bar."
 refresh()
 assert(page.panel.height + 48 <= 294, "The grouped panel must fit above the guild footer at the native page height")
 assert(page.teamPrevious == nil and page.teamNext == nil and page.teamCounter == nil)

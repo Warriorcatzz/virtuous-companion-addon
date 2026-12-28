@@ -754,7 +754,7 @@ local function refreshRecruitment()
   page.previewPlaceholder:SetShown(text == "")
   page.previewPlaceholder:SetText(displayText(reason or team and team.unavailableReason or "Choose an available recruitment message."))
   page.message:SetText(displayText(Virtuous.RecruitmentMacroStatus and Virtuous:RecruitmentMacroStatus()
-    or "VRecruit will appear in this character's macro list after the Companion syncs."))
+    or "VRecruit will appear in /macro (General Macros) after the Companion syncs."))
 end
 
 local function chooseRecruitmentTeam(teamId)

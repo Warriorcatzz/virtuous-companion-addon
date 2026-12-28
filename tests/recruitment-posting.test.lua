@@ -1,8 +1,8 @@
 -- Recruitment data belongs to the synced officer snapshot. These tests exercise
 -- posting without constructing or opening the recruitment UI.
 local guid, guild, desktop, combat, lockdown = "Player-1-Officer", true, true, false, false
-local channels, sent, macros, created = {}, {}, {}, {}
-local onMacroCreated
+local channels, sent, macros, created, edited, deleted = {}, {}, {}, {}, {}, {}
+local onMacroCreated, onMacroEdited, onMacroDeleted, sortOnCreate
 local accountMacros, characterMacros = 0, 0
 local dispatcher = "/run if Virtuous then Virtuous:PostRecruitment() end"
 
@@ -23,17 +23,54 @@ function GetMacroInfo(index)
 end
 function CreateMacro(name, icon, body, perCharacter)
   assert(not combat, "Macro creation must never run during combat lockdown")
-  assert(perCharacter == true, "Recruitment macros must be character-specific")
-  assert(characterMacros < Constants.MacroConsts.MAX_CHARACTER_MACROS, "No character macro slots remain")
-  characterMacros = characterMacros + 1
-  local index = Constants.MacroConsts.MAX_ACCOUNT_MACROS + characterMacros
-  macros[index] = { name = name, icon = icon, body = body }
-  created[#created + 1] = { name = name, body = body, perCharacter = perCharacter, index = index }
+  assert(perCharacter == false, "Recruitment must create one shared General macro")
+  assert(icon == 134400, "The shared macro must use the question-mark icon")
+  assert(accountMacros < Constants.MacroConsts.MAX_ACCOUNT_MACROS, "No General macro slots remain")
+  accountMacros = accountMacros + 1
+  local macro = { name = name, icon = icon, body = body }
+  macros[accountMacros] = macro
+  if sortOnCreate then
+    local general = {}
+    for index = 1, accountMacros do general[index] = macros[index] end
+    table.sort(general, function(a, b) return a.name < b.name end)
+    for index, value in ipairs(general) do macros[index] = value end
+  end
+  local index
+  for current = 1, accountMacros do if macros[current] == macro then index = current end end
+  created[#created + 1] = { name = name, icon = icon, body = body, perCharacter = perCharacter, index = index }
   if onMacroCreated then onMacroCreated() end
   return index
 end
-function EditMacro() error("A stable recruitment dispatcher must not overwrite existing macros") end
-function DeleteMacro() error("Recruitment must not delete user macros") end
+local function owned(macro)
+  return macro and macro.name == "VRecruit" and type(macro.body) == "string"
+    and macro.body:gsub("[\r\n]+$", "") == dispatcher
+end
+function EditMacro(index, name, icon, body)
+  assert(not combat, "Macro editing must never run during combat lockdown")
+  local macro = macros[index]
+  assert(index <= Constants.MacroConsts.MAX_ACCOUNT_MACROS and owned(macro), "Only a known shared dispatcher can have its icon repaired")
+  assert((name == nil or name == "VRecruit") and icon == 134400 and (body == nil or body == dispatcher))
+  macro.name, macro.icon, macro.body = name or macro.name, icon, body or macro.body
+  edited[#edited + 1] = { index = index, name = name, icon = icon, body = body }
+  if onMacroEdited then onMacroEdited() end
+  return index
+end
+function DeleteMacro(index)
+  assert(not combat, "Macro deletion must never run during combat lockdown")
+  assert(owned(macros[index]), "User-created or edited macros must never be deleted")
+  local verifiedShared = false
+  for current = 1, accountMacros do
+    if current ~= index and owned(macros[current]) and macros[current].icon == 134400 then verifiedShared = true end
+  end
+  assert(verifiedShared, "A verified shared macro must exist before deleting any old copy")
+  deleted[#deleted + 1] = { index = index, macro = macros[index] }
+  local general = index <= Constants.MacroConsts.MAX_ACCOUNT_MACROS
+  local finish = general and accountMacros or Constants.MacroConsts.MAX_ACCOUNT_MACROS + characterMacros
+  for current = index, finish - 1 do macros[current] = macros[current + 1] end
+  macros[finish] = nil
+  if general then accountMacros = accountMacros - 1 else characterMacros = characterMacros - 1 end
+  if onMacroDeleted then onMacroDeleted() end
+end
 
 local function findChannel(identifier)
   for _, channel in ipairs(channels) do
@@ -95,10 +132,11 @@ local function reset()
     { id = 2, name = "Handel - Stadt", zoneId = 2 },
     { id = 9, name = "GuildRecruit" },
   }
-  sent, macros, created = {}, {}, {}
-  onMacroCreated = nil
+  sent, macros, created, edited, deleted = {}, {}, {}, {}, {}, {}
+  onMacroCreated, onMacroEdited, onMacroDeleted, sortOnCreate = nil, nil, nil, false
   accountMacros, characterMacros = 0, 0
   VirtuousAddonDB.recruitmentPreferences = nil
+  Virtuous.recruitmentMacroFailure, Virtuous.recruitmentMacroCreating = nil, nil
   snapshot()
 end
 local function unavailable(fn)
@@ -220,145 +258,240 @@ for _, bad in ipairs({ "/2 " .. utf8Message .. "x", "/2 Safe\n/run bad()", "/2 S
   unavailable(function() return Virtuous:PostRecruitment() end)
 end
 
--- Creating and reusing a stable character macro must not send chat or modify a
--- similarly named user macro. Account-wide macros are not reusable ownership.
-reset()
-Virtuous:SelectRecruitment("blue", 1)
-local macroIndex, reason = Virtuous:CreateRecruitmentMacro()
-assert(macroIndex and macros[macroIndex].name == "VRecruit", tostring(reason))
-assert(macros[macroIndex].body == dispatcher and #dispatcher <= 255)
-assert(#created == 1 and #sent == 0)
-assert(Virtuous:CreateRecruitmentMacro() == macroIndex and #created == 1)
-snapshot("/2 Changed recruitment")
-channels[1].id = 5
-assert(Virtuous:CreateRecruitmentMacro() == macroIndex and #created == 1)
-posted("Changed recruitment", "CHANNEL", 5)
-assert(macros[macroIndex].body == dispatcher, "Updates should flow through the dispatcher without rewriting the macro")
+-- General and character macros have independent storage and capacities. Only
+-- an exact managed name plus dispatcher body permits repair or migration.
+local function managed(icon, body)
+  return { name = "VRecruit", icon = icon or 134400, body = body or dispatcher }
+end
+local function user(name)
+  return { name = name or "User", icon = 1, body = "/say My own macro" }
+end
+local function seed(general, character)
+  macros, accountMacros, characterMacros = {}, #general, #character
+  for index, macro in ipairs(general) do macros[index] = macro end
+  for index, macro in ipairs(character) do macros[120 + index] = macro end
+end
+local function invariant()
+  local count, sharedIndex = 0
+  for index = 1, accountMacros do
+    if owned(macros[index]) then
+      count, sharedIndex = count + 1, index
+      assert(macros[index].icon == 134400, "The shared dispatcher must have the question-mark icon")
+    end
+  end
+  assert(count == 1, "Exactly one managed General macro must remain")
+  for index = 121, 120 + characterMacros do assert(not owned(macros[index]), "Legacy character copies must be migrated") end
+  assert(#sent == 0, "Macro maintenance must never send chat")
+  return sharedIndex
+end
 
-reset()
-characterMacros = 1
-macros[121] = { name = "VRecruit", body = "/say My own macro", icon = 1 }
-unavailable(function() return Virtuous:CreateRecruitmentMacro() end)
-assert(macros[121].body == "/say My own macro" and #created == 0)
-reset()
-accountMacros = 1
-macros[1] = { name = "VRecruit", body = dispatcher, icon = 1 }
-local index = Virtuous:CreateRecruitmentMacro()
-assert(index ~= 1 and macros[1].body == dispatcher, "An account-wide macro cannot be claimed as the character macro")
-if index then assert(index > Constants.MacroConsts.MAX_ACCOUNT_MACROS) end
-
-reset()
-characterMacros = Constants.MacroConsts.MAX_CHARACTER_MACROS
-for index = 1, characterMacros do macros[120 + index] = { name = "User" .. index, body = "/say user", icon = 1 } end
-unavailable(function() return Virtuous:CreateRecruitmentMacro() end)
-assert(#created == 0)
-reset()
-accountMacros = Constants.MacroConsts.MAX_ACCOUNT_MACROS
-for index = 1, accountMacros do macros[index] = { name = "Account" .. index, body = "/say user", icon = 1 } end
-assert(Virtuous:CreateRecruitmentMacro(), "Full account slots must not hide free character slots")
-reset()
-combat = true
-unavailable(function() return Virtuous:CreateRecruitmentMacro() end)
-assert(#created == 0)
-combat = false
-assert(Virtuous:CreateRecruitmentMacro(), "Creating after combat must recover normally")
-
--- The managed macro exists without opening a window or clicking a create
--- button. A default team is selected from the authoritative synced snapshot.
+-- Automatic creation works before the UI is opened, and status is read-only.
 reset()
 local pendingStatus = Virtuous:RecruitmentMacroStatus()
 assert(type(pendingStatus) == "string" and #pendingStatus > 0)
-assert(#created == 0 and #sent == 0, "Status reads must not create the initial macro")
-local autoIndex, autoReason = Virtuous:MaintainRecruitmentMacro()
-assert(autoIndex and macros[autoIndex].name == "VRecruit", tostring(autoReason))
+assert(#created == 0 and #edited == 0 and #deleted == 0 and #sent == 0)
+local index, reason = Virtuous:MaintainRecruitmentMacro()
+assert(index and index == invariant(), tostring(reason))
+assert(index <= 120 and created[1].perCharacter == false and created[1].icon == 134400)
 assert(Virtuous:RecruitmentPreferences().teamId == "blue")
-assert(macros[autoIndex].body == dispatcher and #created == 1 and #sent == 0)
-for _ = 1, 3 do assert(Virtuous:MaintainRecruitmentMacro() == autoIndex) end
-assert(#created == 1, "Repeated background refreshes must reuse the character macro")
-local readyStatus = Virtuous:RecruitmentMacroStatus()
-assert(type(readyStatus) == "string" and readyStatus:find("VRecruit", 1, true))
-assert(#created == 1 and #sent == 0, "Reading macro status must have no macro or chat side effects")
+assert(macros[index].body == dispatcher and #dispatcher <= 255)
+for _ = 1, 3 do assert(Virtuous:MaintainRecruitmentMacro() == index) end
+assert(#created == 1 and #edited == 0 and #deleted == 0)
+assert(Virtuous:RecruitmentMacroStatus() == "VRecruit is ready in /macro (General Macros). Drag it to your action bar.")
+assert(#created == 1 and #edited == 0 and #deleted == 0 and #sent == 0)
+snapshot("/2 Changed recruitment")
+channels[1].id = 5
+assert(Virtuous:MaintainRecruitmentMacro() == index and #created == 1)
+posted("Changed recruitment", "CHANNEL", 5)
+assert(macros[index].body == dispatcher, "New data follows the stable dispatcher without editing its body")
 
--- Selecting a team or destination also maintains the macro automatically.
+-- Reuse an existing shared dispatcher; trailing newlines are valid ownership.
 reset()
-assert(Virtuous:SelectRecruitment("red", 1))
-assert(#created == 1 and created[1].body == dispatcher)
-assert(Virtuous:SetRecruitmentDestination({ kind = "chat", chatType = "GUILD" }))
-assert(#created == 1 and #sent == 0)
-assert(Virtuous:SelectRecruitment("blue", 2))
-snapshot(nil, "/2 The latest synced recruitment text")
-assert(Virtuous:MaintainRecruitmentMacro() == created[1].index)
-assert(#created == 1 and macros[created[1].index].body == dispatcher)
-posted("The latest synced recruitment text", "GUILD", nil)
+seed({ managed(134400, dispatcher .. "\r\n") }, {})
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
+assert(invariant() == 1 and #created == 0 and #edited == 0 and #deleted == 0)
 reset()
-assert(Virtuous:SetRecruitmentDestination({ kind = "chat", chatType = "SAY" }))
-assert(#created == 1, "Choosing a destination must maintain the macro before any UI opens")
+seed({ managed(1) }, {})
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
+assert(invariant() == 1 and #edited == 1 and #created == 0)
+for _ = 1, 3 do assert(Virtuous:MaintainRecruitmentMacro() == 1) end
+assert(#edited == 1, "Icon repair must be idempotent and avoid UPDATE_MACROS edit loops")
+reset()
+local renamed = { name = "My renamed macro", icon = 1, body = dispatcher }
+seed({ renamed }, {})
+assert(Virtuous:MaintainRecruitmentMacro() == 2)
+assert(invariant() == 2 and macros[1] == renamed and renamed.icon == 1)
 
--- CreateMacro may synchronously trigger UPDATE_MACROS before returning. The
--- background maintenance path must not recurse into a second creation.
+-- Full character slots do not block the shared macro. Full General slots do,
+-- and a legacy character macro must survive until migration can succeed.
 reset()
-local reentries = 0
-onMacroCreated = function()
-  reentries = reentries + 1
-  assert(reentries == 1, "Macro maintenance must guard synchronous update reentry")
-  Virtuous:MaintainRecruitmentMacro()
-end
-assert(Virtuous:MaintainRecruitmentMacro())
-assert(reentries == 1 and #created == 1 and #sent == 0)
-onMacroCreated = nil
-macros[created[1].index], characterMacros = nil, 0
-assert(Virtuous:MaintainRecruitmentMacro())
-assert(#created == 2, "Deleting the managed macro must allow automatic recreation")
-assert(macros[created[2].index].body == dispatcher)
+local character = {}
+for current = 1, 30 do character[current] = user("Character" .. current) end
+seed({}, character)
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
+assert(invariant() == 1 and characterMacros == 30 and #deleted == 0)
 reset()
+local general = {}
+for current = 1, 120 do general[current] = user("Account" .. current) end
+local legacy = managed(1)
+seed(general, { legacy })
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+assert(Virtuous:RecruitmentMacroStatus():lower():find("full", 1, true))
+assert(#created == 0 and #edited == 0 and #deleted == 0 and macros[121] == legacy)
+macros[120], accountMacros = nil, 119
+assert(Virtuous:MaintainRecruitmentMacro() == 120)
+assert(invariant() == 120 and #created == 1 and #deleted == 1 and characterMacros == 0)
+
+-- Create and verify the shared copy before deleting the legacy character copy.
+reset()
+legacy = managed(1)
+local keepCharacter = user("Character keep")
+seed({ user("Account keep") }, { legacy, keepCharacter })
+assert(Virtuous:MaintainRecruitmentMacro() == 2)
+assert(invariant() == 2 and #created == 1 and #deleted == 1)
+assert(deleted[1].macro == legacy and deleted[1].index == 121)
+assert(macros[121] == keepCharacter and characterMacros == 1)
+
+-- Every redundant owned copy is removed high-to-low so index compaction cannot
+-- delete a user macro or accidentally skip a later legacy copy.
+reset()
+local keepAccountA, keepAccountB = user("Alpha"), user("Omega")
+keepCharacter = user("Character keep")
+seed({ keepAccountA, managed(1), keepAccountB, managed() }, { managed(1), keepCharacter, managed(1) })
+assert(Virtuous:MaintainRecruitmentMacro() == 2)
+assert(invariant() == 2 and #created == 0 and #edited == 1 and #deleted == 3)
+assert(deleted[1].index == 123 and deleted[2].index == 121 and deleted[3].index == 4)
+assert(accountMacros == 3 and macros[1] == keepAccountA and macros[3] == keepAccountB)
+assert(characterMacros == 1 and macros[121] == keepCharacter)
+assert(Virtuous:MaintainRecruitmentMacro() == 2 and #edited == 1 and #deleted == 3)
+
+-- Capacity does not prevent deduplication when a shared copy already exists.
+reset()
+general = {}
+for current = 1, 120 do general[current] = user("Account" .. current) end
+general[60] = managed(1)
+seed(general, { managed(1) })
+assert(Virtuous:MaintainRecruitmentMacro() == 60)
+assert(invariant() == 60 and #created == 0 and accountMacros == 120 and #deleted == 1)
+
+-- A creation failure or failed verification must preserve the only legacy copy.
+reset()
+legacy = managed(1)
+seed({}, { legacy })
 local realCreateMacro = CreateMacro
+CreateMacro = function() return nil end
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+assert(macros[121] == legacy and #deleted == 0 and accountMacros == 0)
 CreateMacro = function() error("fixture macro API failure") end
 unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+assert(macros[121] == legacy and #deleted == 0)
 assert(not Virtuous:RecruitmentMacroStatus():find("fixture macro API failure", 1, true))
 CreateMacro = realCreateMacro
-assert(Virtuous:MaintainRecruitmentMacro() and #created == 1,
-  "A macro API failure must release the reentry guard so a later event can recover")
-
--- The dispatcher can wait for General to be joined; creation must not depend
--- on a currently resolved channel number or advertise to another channel.
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
+assert(invariant() == 1 and #created == 1 and #deleted == 1)
 reset()
-channels = { { id = 1, name = "Trade", zoneId = 2 } }
-assert(Virtuous:MaintainRecruitmentMacro())
-assert(#created == 1 and #sent == 0)
-unavailable(function() return Virtuous:PostRecruitment() end)
-channels[#channels + 1] = { id = 7, name = "General", zoneId = 1 }
-assert(Virtuous:MaintainRecruitmentMacro() == created[1].index and #created == 1)
-posted("Blue needs Healers. Tue/Thu 20:00-23:00 ST.", "CHANNEL", 7)
+legacy = managed(1)
+seed({}, { legacy })
+onMacroCreated = function()
+  macros[created[1].index].body = "/say Changed while CreateMacro was returning"
+end
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+assert(macros[121] == legacy and #deleted == 0, "An unverified shared replacement must not remove the legacy macro")
+assert(macros[1].body == "/say Changed while CreateMacro was returning")
 
--- Combat postpones creation until the regen event retries it. Capacity and
--- user-name collisions report a reason while preserving all existing macros.
+-- The returned creation index may move when WoW sorts the General macro list.
+reset()
+keepAccountA, keepAccountB = user("ZZZ"), user("AAA")
+keepCharacter = user("Character keep")
+seed({ keepAccountA, keepAccountB }, { managed(1), keepCharacter })
+sortOnCreate = true
+assert(Virtuous:MaintainRecruitmentMacro() == 2)
+assert(invariant() == 2 and macros[1] == keepAccountB and macros[3] == keepAccountA)
+assert(macros[121] == keepCharacter and #created == 1 and #deleted == 1)
+
+-- A same-name different-body macro anywhere is a conflict, including one that
+-- appears after an owned copy. All copies and icons remain untouched.
+for _, conflictInCharacter in ipairs({ false, true }) do
+  reset()
+  local conflict = user("VRecruit")
+  local firstOwned, oldCharacter = managed(1), managed(1)
+  if conflictInCharacter then seed({ firstOwned }, { oldCharacter, conflict })
+  else seed({ firstOwned, conflict }, { oldCharacter }) end
+  unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+  assert(#created == 0 and #edited == 0 and #deleted == 0)
+  assert(macros[1] == firstOwned and firstOwned.icon == 1 and macros[121] == oldCharacter)
+  assert(conflict.body == "/say My own macro" and Virtuous:RecruitmentMacroStatus():find("VRecruit", 1, true))
+end
+
+-- Create/Edit/Delete can synchronously reenter through UPDATE_MACROS. The
+-- maintenance guard covers the entire repair/migration transaction.
+reset()
+local createReentries = 0
+onMacroCreated = function()
+  createReentries = createReentries + 1
+  assert(createReentries == 1)
+  Virtuous:MaintainRecruitmentMacro()
+end
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
+assert(invariant() == 1 and createReentries == 1 and #created == 1)
+onMacroCreated = nil
+macros[1], accountMacros = nil, 0
+assert(Virtuous:MaintainRecruitmentMacro() == 1 and #created == 2)
+assert(invariant() == 1)
+reset()
+seed({ managed(1) }, { managed(1), managed(1) })
+local editReentries, deleteReentries = 0, 0
+onMacroEdited = function() editReentries = editReentries + 1; Virtuous:MaintainRecruitmentMacro() end
+onMacroDeleted = function() deleteReentries = deleteReentries + 1; Virtuous:MaintainRecruitmentMacro() end
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
+assert(invariant() == 1 and editReentries == 1 and deleteReentries == 2)
+assert(#edited == 1 and #deleted == 2 and #created == 0)
+
+-- Each alt removes its own old character copy on login while reusing the one
+-- shared dispatcher. Destination and team preferences remain per character.
+guid = "Player-1-AnotherOfficer"
+macros[121], characterMacros = managed(1), 1
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
+assert(invariant() == 1 and #created == 0 and characterMacros == 0)
+
+-- Combat postpones every macro mutation and a later regen retry recovers.
+reset()
+legacy = managed(1)
+seed({ managed(1) }, { legacy })
+combat = true
+unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
+assert(#created == 0 and #edited == 0 and #deleted == 0 and macros[121] == legacy)
+assert(Virtuous:RecruitmentMacroStatus():lower():find("combat", 1, true))
+combat = false
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
+assert(invariant() == 1 and #edited == 1 and #deleted == 1)
 reset()
 combat = true
 unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
-local combatStatus = Virtuous:RecruitmentMacroStatus()
-assert(type(combatStatus) == "string" and combatStatus:lower():find("combat", 1, true))
-assert(#created == 0)
+assert(#created == 0 and #edited == 0 and #deleted == 0)
 combat = false
-assert(Virtuous:MaintainRecruitmentMacro() and #created == 1)
-reset()
-characterMacros = Constants.MacroConsts.MAX_CHARACTER_MACROS
-for index = 1, characterMacros do macros[120 + index] = { name = "User" .. index, body = "/say user", icon = 1 } end
-unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
-local fullStatus = Virtuous:RecruitmentMacroStatus()
-assert(type(fullStatus) == "string" and fullStatus:lower():find("full", 1, true))
-assert(#created == 0 and macros[121].body == "/say user")
-macros[150], characterMacros = nil, characterMacros - 1
-assert(Virtuous:MaintainRecruitmentMacro() and #created == 1)
-reset()
-characterMacros = 1
-macros[121] = { name = "VRecruit", body = "/say My own macro", icon = 1 }
-unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
-local conflictStatus = Virtuous:RecruitmentMacroStatus()
-assert(type(conflictStatus) == "string" and #conflictStatus > 0)
-assert(#created == 0 and macros[121].body == "/say My own macro")
+assert(Virtuous:MaintainRecruitmentMacro() == 1 and invariant() == 1)
 
--- Invalid snapshots and missing current authorization never create macros.
--- Losing access also makes a previously created dispatcher stop posting.
+-- Selection maintains the shared macro automatically without posting. A
+-- temporarily missing General channel affects posting, not macro creation.
+reset()
+assert(Virtuous:SelectRecruitment("red", 1))
+assert(#created == 1 and created[1].perCharacter == false and invariant() == 1)
+assert(Virtuous:SetRecruitmentDestination({ kind = "chat", chatType = "GUILD" }))
+assert(Virtuous:SelectRecruitment("blue", 2))
+snapshot(nil, "/2 The latest synced recruitment text")
+assert(Virtuous:MaintainRecruitmentMacro() == 1 and #created == 1 and #edited == 0)
+posted("The latest synced recruitment text", "GUILD", nil)
+reset()
+channels = { { id = 1, name = "Trade", zoneId = 2 } }
+assert(Virtuous:MaintainRecruitmentMacro() == 1 and invariant() == 1)
+unavailable(function() return Virtuous:PostRecruitment() end)
+channels[#channels + 1] = { id = 7, name = "General", zoneId = 1 }
+assert(Virtuous:MaintainRecruitmentMacro() == 1 and #created == 1)
+posted("Blue needs Healers. Tue/Thu 20:00-23:00 ST.", "CHANNEL", 7)
+
+-- Invalid snapshots or missing authorization never create, edit or migrate a
+-- macro. Losing access makes an existing shared dispatcher stop posting.
 for _, deny in ipairs({
   function() snapshot("/run bad()") end,
   function() VirtuousAddonDB.officerTools.authorized = false end,
@@ -369,13 +502,13 @@ for _, deny in ipairs({
   reset()
   deny()
   unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
-  assert(#created == 0, "Unavailable recruitment must not create an automatic macro")
+  assert(#created == 0 and #edited == 0 and #deleted == 0 and #sent == 0)
 end
 reset()
-assert(Virtuous:MaintainRecruitmentMacro())
+assert(Virtuous:MaintainRecruitmentMacro() == 1)
 VirtuousAddonDB.officerTools.authorized = false
 unavailable(function() return Virtuous:MaintainRecruitmentMacro() end)
 unavailable(function() return Virtuous:PostRecruitment() end)
-assert(#created == 1 and macros[created[1].index].body == dispatcher)
+assert(#created == 1 and macros[1].body == dispatcher and #deleted == 0)
 
-print("Recruitment posting: dynamic General, authorization, UTF-8 bounds, automatic character macro lifecycle and safe ownership passed")
+print("Recruitment posting: dynamic General, authorization, UTF-8 bounds, one shared question-mark macro, safe migration, reentry and independent scope capacities passed")
