@@ -322,6 +322,8 @@ events:RegisterEvent("UPDATE_MACROS")
 events:SetScript("OnEvent", function(_, event, arg)
   if event == "ADDON_LOADED" and arg == addonName then
     Virtuous:InitializeDatabase()
+  elseif event == "ADDON_LOADED" and arg == "Blizzard_Communities" and VirtuousAddonDB then
+    if Virtuous.CreateWindow then Virtuous:CreateWindow() end
   elseif event == "PLAYER_LOGIN" then
     VirtuousAddonDB.character = playerIdentity()
     Virtuous:UpdateGuildAccess()

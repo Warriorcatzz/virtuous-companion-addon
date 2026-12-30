@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.17 - 2026-12-30
+
+- Leave Guild & Communities demand-loaded during login and background guild sync; attach Companion tabs when Blizzard loads its window normally.
+- Open Companion through the native guild-window path and keep an already-open Chat or Roster window open when using /vt.
+
 ## 0.13.16 - 2026-12-30
 
 - Fix the Discord roster column interrupting Blizzard's Guild & Communities window when WoW supplies a protected character name.

@@ -1401,9 +1401,12 @@ local function createSideTab(frame, name)
   return tab
 end
 
-local function loadCommunities()
-  if CommunitiesFrame then return CommunitiesFrame end
-  if C_AddOns and C_AddOns.LoadAddOn then pcall(C_AddOns.LoadAddOn, "Blizzard_Communities")
+local function loadCommunities(allowLoad)
+  -- Login and roster sync may attach to existing UI, but must not initialize
+  -- Blizzard's demand-loaded guild window before the player opens it.
+  if CommunitiesFrame or not allowLoad then return CommunitiesFrame end
+  if UIParentLoadAddOn then pcall(UIParentLoadAddOn, "Blizzard_Communities")
+  elseif C_AddOns and C_AddOns.LoadAddOn then pcall(C_AddOns.LoadAddOn, "Blizzard_Communities")
   elseif LoadAddOn then pcall(LoadAddOn, "Blizzard_Communities") end
   return CommunitiesFrame
 end
@@ -1418,10 +1421,10 @@ local function refreshCommunitiesTabs()
   setTabState()
 end
 
-function Virtuous:CreateWindow()
+function Virtuous:CreateWindow(allowLoad)
   if self.IsGuildMember and not self:IsGuildMember() then return false end
   if window then return true end
-  local guildFrame = loadCommunities()
+  local guildFrame = loadCommunities(allowLoad)
   if not guildFrame then return false end
   if self.InstallDiscordRoster then self:InstallDiscordRoster(guildFrame) end
 
@@ -1749,9 +1752,13 @@ end
 
 function Virtuous:Toggle()
   if self.IsGuildMember and not self:IsGuildMember() then self:Notify("Virtuous Companion is only available on characters in the Virtuous guild."); return end
-  if not self:CreateWindow() then self:Notify("The Guild & Communities window is not available in this client."); return end
-  local guildFrame = window:GetParent()
-  if not guildFrame:IsShown() and ToggleGuildFrame then ToggleGuildFrame() end
+  -- Use the same first-open path as Blizzard's guild button. Loading can
+  -- synchronously create our panel through ADDON_LOADED; creation is idempotent.
+  if not CommunitiesFrame and ToggleGuildFrame then ToggleGuildFrame() end
+  if not self:CreateWindow(true) then self:Notify("The Guild & Communities window is not available in this client."); return end
+  -- The panel's Benefits parent is normally hidden in Chat/Roster mode.
+  -- Only the guild root tells us whether the window actually needs opening.
+  if not guildFrameRoot:IsShown() and ToggleGuildFrame then ToggleGuildFrame() end
   showPage(activePage)
 end
 
