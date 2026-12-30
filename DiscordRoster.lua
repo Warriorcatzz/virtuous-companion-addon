@@ -85,11 +85,16 @@ function Virtuous:OpenCrafterWhisper(crafter)
 end
 
 function Virtuous:DiscordNameForCharacter(value)
+  -- Native roster names can be secret, even in our post-hooks. Inspecting
+  -- one interrupts Blizzard's layout and leaves Communities blank/loading.
+  if issecretvalue and issecretvalue(value) then return "" end
   if self.IsGuildMember and not self:IsGuildMember() then return "" end
   local name, realm = tostring(value or ""):match("^([^-]+)%-(.+)$")
   if realm then
-    local normalizedRealm = GetNormalizedRealmName and GetNormalizedRealmName() or ""
-    local displayRealm = GetRealmName and GetRealmName() or ""
+    local normalizedRealm, displayRealm = "", ""
+    if GetNormalizedRealmName then normalizedRealm = GetNormalizedRealmName() end
+    if GetRealmName then displayRealm = GetRealmName() end
+    if issecretvalue and (issecretvalue(normalizedRealm) or issecretvalue(displayRealm)) then return "" end
     local realmKey = key(realm):gsub("[%s%-]", "")
     if realmKey ~= key(normalizedRealm):gsub("[%s%-]", "") and realmKey ~= key(displayRealm):gsub("[%s%-]", "") then return "" end
   end

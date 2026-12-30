@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.16 - 2026-12-30
+
+- Fix the Discord roster column interrupting Blizzard's Guild & Communities window when WoW supplies a protected character name.
+- Leave Discord names blank while native identity or realm data is protected, then restore them on a normal roster update.
+
 ## 0.13.15 - 2026-12-28
 
 - Create VRecruit in General Macros with the red question-mark icon, shared across the account.

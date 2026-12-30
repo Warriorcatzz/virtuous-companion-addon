@@ -134,6 +134,47 @@ row.Note.color = { 0.5, 0.5, 0.5, 1 }
 row:UpdatePresence()
 assert(row.VirtuousDiscordName.color[1] == 0.5, "Offline styling follows the native row")
 
+-- Protected names can reach our post-hook during Blizzard's own layout.
+-- Inspecting one aborts that layout, leaving Communities blank or loading.
+local secretName = setmetatable({}, {
+  __tostring = function() error("Cannot stringify a protected name") end,
+  __index = function() error("Cannot index a protected name") end,
+})
+local secretRealm = setmetatable({}, getmetatable(secretName))
+issecretvalue = function(value) return rawequal(value, secretName) or rawequal(value, secretRealm) end
+row.member = { name = "Main" }
+row:RefreshExpandedColumns()
+assert(row.VirtuousDiscordName.text == "Discord Name")
+row.member.name = secretName
+local nativeLayoutFinished = false
+local function nativeLayout()
+  list:RefreshLayout()
+  row:RefreshExpandedColumns()
+  row:UpdatePresence()
+  list:RefreshListDisplay()
+  list.ScrollBox.scripts.OnUpdate(list.ScrollBox, 0.2)
+  nativeLayoutFinished = true
+end
+nativeLayout()
+assert(nativeLayoutFinished, "The Discord column cannot interrupt the native layout")
+assert(row.VirtuousDiscordName.text == "", "Protected names must clear a recycled row's Discord label")
+row.scripts.OnEnter()
+assert(rawequal(row.member.name, secretName), "The addon must preserve native member information")
+assert(Virtuous:DiscordNameForCharacter(secretName) == "", "Direct lookups must reject protected names before inspecting them")
+local normalizedRealm, displayRealm = GetNormalizedRealmName, GetRealmName
+GetNormalizedRealmName = function() return secretRealm end
+assert(Virtuous:DiscordNameForCharacter("Main-EasternPlaguelands") == "", "Protected realm data cannot be normalized")
+GetNormalizedRealmName = normalizedRealm
+GetRealmName = function() return secretRealm end
+assert(Virtuous:DiscordNameForCharacter("Main-EasternPlaguelands") == "", "Protected displayed realms cannot be normalized")
+GetRealmName = displayRealm
+row.member.name = "Main"
+nativeLayout()
+assert(row.VirtuousDiscordName.text == "Discord Name", "Normal updates must recover without reinstalling hooks")
+assert(Virtuous:DiscordNameForCharacter(nil) == "")
+issecretvalue = nil -- Older clients still support ordinary roster lookups.
+assert(Virtuous:DiscordNameForCharacter("Main-EasternPlaguelands") == "Discord Name")
+
 list.expandedDisplay = false
 list:RefreshLayout()
 assert(not row.VirtuousDiscordName:IsShown())
